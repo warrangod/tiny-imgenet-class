@@ -1,0 +1,67 @@
+services:
+  tiny-imagenet-trainer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tiny-imagenet-classifier:latest
+    container_name: tiny-imagenet-dev
+
+    # GPU configuration (Docker Compose V2)
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    # Environment variables
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - TF_FORCE_GPU_ALLOW_GROWTH=true
+      - TF_CPP_MIN_LOG_LEVEL=2
+
+    # Volume mounts
+    volumes:
+      - ./src:/app/src
+      - ./notebooks:/app/notebooks
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./checkpoints:/app/checkpoints
+      - ./configs:/app/configs
+
+    # Port mappings
+    ports:
+      - "8888:8888"  # Jupyter
+      - "6006:6006"  # TensorBoard
+
+    # Working directory
+    working_dir: /app
+
+    # Keep container running
+    stdin_open: true
+    tty: true
+
+    # Command to start Jupyter
+    command: >
+      bash -c "
+      jupyter notebook --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token='' --NotebookApp.password=''
+      "
+
+  # Optional: TensorBoard service
+  tensorboard:
+    image: tiny-imagenet-classifier:latest
+    container_name: tiny-imagenet-tensorboard
+
+    volumes:
+      - ./logs:/app/logs
+
+    ports:
+      - "6007:6006"
+
+    working_dir: /app
+
+    command: tensorboard --logdir=/app/logs --host=0.0.0.0 --port=6006
+
+    profiles:
+      - tensorboard

@@ -1,0 +1,24 @@
+TensorFlow Dataset Configuration
+============================================================
+
+Batch size: 32
+Image size: (64, 64)
+Number of classes: 200
+
+Training samples: 100000
+Validation samples: 10000
+Training steps per epoch: 3125
+Validation steps: 312
+
+Preprocessing:
+  - Resize to 64x64
+  - Normalize to [0, 1]
+  - Standardize with ImageNet mean/std
+
+Augmentation (training only):
+  - Random horizontal flip
+  - Random vertical flip
+  - Random rotation (±20 degrees)
+  - Random brightness (±10%)
+  - Random contrast (0.9-1.1)
+  - Random saturation (0.9-1.1)
