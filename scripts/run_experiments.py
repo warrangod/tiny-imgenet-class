@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""
+Experimental Runner for Tiny ImageNet Classification
+
+This script runs all experiments defined in configs/experiments/
+to find the best model for Tiny ImageNet classification.
+
+Based on paper: "CNN vs ViT Efficiency Study on Tiny-ImageNet"
+Goal: Find model with ≤5% accuracy degradation vs ViT-Base/16
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List
+
+import yaml
+
+# Add project root to path
+sys.path.append(str(Path(__file__).parent.parent))
+
+import tensorflow as tf
+from src.data.tfrecord_creator import TinyImageNetTFDataset
+from src.models.model_architectures import get_model
+from src.training.train_utils import (
+    create_callbacks,
+    get_optimizer,
+    compile_model,
+)
+
+
+def load_config(config_path: str) -> Dict:
+    """Load experiment configuration from YAML file."""
+    with open(config_path, 'r') as f:
+        config = yaml.safe_load(f)
+    return config
+
+
+def train_experiment(config: Dict) -> Dict:
+    """
+    Train a single experiment based on configuration.
+    
+    Args:
+        config: Experiment configuration dictionary
+        
+    Returns:
+        Dictionary with training results
+    """
+    print(f"\n{'='*80}")
+    print(f"Experiment: {config['experiment_name']}")
+    print(f"Description: {config['description']}")
+    print(f"{'='*80}\n")
+    
+    # Create data pipeline
+    print("Creating data pipeline...")
+    dataset_creator = TinyImageNetTFDataset(
+        data_dir=config['data']['data_dir'],
+        batch_size=config['data']['batch_size'],
+        img_size=tuple(config['data']['image_size']),
+        cache=config['data'].get('cache', True),
+        augmentation_config=config['data'].get('augmentation', {}),
+        num_classes=config['data'].get('num_classes', None),  # Support class subset
+        selected_classes=config['data'].get('selected_classes', None),
+    )
+    
+    # Create datasets
+    train_dataset, val_dataset = dataset_creator.create_datasets()
+    
+    # Get dataset sizes
+    hf_dataset = dataset_creator.load_hf_dataset()
+    
+    # Calculate actual dataset size (accounting for class filtering)
+    if dataset_creator.selected_classes is not None:
+        train_info = dataset_creator.filter_dataset_by_classes(
+            hf_dataset['train'], 
+            dataset_creator.selected_classes
+        )
+        val_info = dataset_creator.filter_dataset_by_classes(
+            hf_dataset['valid'], 
+            dataset_creator.selected_classes
+        )
+        train_size = train_info['total_samples']
+        val_size = val_info['total_samples']
+    else:
+        train_size = len(hf_dataset['train'])
+        val_size = len(hf_dataset['valid'])
+    
+    steps_per_epoch = train_size // config['data']['batch_size']
+    validation_steps = val_size // config['data']['batch_size']
+    
+    print(f"\nDataset info:")
+    print(f"  Number of classes: {dataset_creator.num_classes}")
+    print(f"  Training samples: {train_size:,}")
+    print(f"  Validation samples: {val_size:,}")
+    print(f"  Batch size: {config['data']['batch_size']}")
+    print(f"  Steps per epoch: {steps_per_epoch}")
+    print(f"  Validation steps: {validation_steps}")
+    
+    # Build model
+    print(f"\nBuilding model: {config['model']['name']}...")
+    model = get_model(
+        model_name=config['model']['name'],
+        input_shape=tuple(config['model']['input_shape']),
+        num_classes=config['model']['num_classes'],
+    )
+    
+    print(f"Model parameters: {model.count_params():,}")
+    
+    # Create optimizer
+    print(f"\nSetting up optimizer: {config['training']['optimizer']}...")
+    optimizer = get_optimizer(
+        optimizer_name=config['training']['optimizer'],
+        learning_rate=config['training']['initial_lr'],
+        momentum=config['training'].get('momentum', 0.9),
+        weight_decay=config['training'].get('weight_decay', 0.0),
+    )
+    
+    # Compile model
+    print("Compiling model...")
+    model.compile(
+        optimizer=optimizer,
+        loss='sparse_categorical_crossentropy',
+        metrics=[
+            'accuracy',
+            tf.keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy'),
+        ],
+    )
+    
+    # Create callbacks
+    print("Creating callbacks...")
+    lr_schedule = config['training'].get('lr_schedule', {})
+    
+    callbacks_list = create_callbacks(
+        model_name=config['model']['name'],
+        checkpoint_dir='./checkpoints',
+        log_dir='./logs',
+        monitor_metric='val_accuracy',
+        early_stopping_patience=config['training'].get('early_stopping_patience', 30),
+        lr_schedule_type=lr_schedule.get('type', 'none'),
+        initial_lr=config['training']['initial_lr'],
+        lr_decay_epochs=lr_schedule.get('decay_epochs', [100, 150]),
+        lr_decay_factor=lr_schedule.get('decay_factor', 0.1),
+    )
+    
+    # Train model
+    print(f"\nStarting training for {config['training']['epochs']} epochs...")
+    print(f"{'='*80}\n")
+    
+    start_time = time.time()
+    
+    history = model.fit(
+        train_dataset,
+        epochs=config['training']['epochs'],
+        steps_per_epoch=steps_per_epoch,
+        validation_data=val_dataset,
+        validation_steps=validation_steps,
+        callbacks=callbacks_list,
+        verbose=1,
+    )
+    
+    training_time = time.time() - start_time
+    
+    print(f"\n{'='*80}")
+    print(f"Training completed in {training_time/3600:.2f} hours")
+    print(f"{'='*80}\n")
+    
+    # Evaluate model
+    print("Evaluating model on validation set...")
+    val_metrics = model.evaluate(val_dataset, steps=validation_steps, verbose=1)
+    
+    # Measure inference time
+    print("\nMeasuring inference time...")
+    if config['evaluation'].get('measure_inference_time', False):
+        # Get a single batch for timing
+        sample_batch = next(iter(val_dataset.take(1)))
+        
+        # Warmup
+        for _ in range(10):
+            _ = model.predict(sample_batch[0], verbose=0)
+        
+        # Measure
+        num_runs = 100
+        start = time.time()
+        for _ in range(num_runs):
+            _ = model.predict(sample_batch[0], verbose=0)
+        avg_inference_time = (time.time() - start) / num_runs * 1000  # ms
+    else:
+        avg_inference_time = None
+    
+    # Compile results
+    results = {
+        'experiment_name': config['experiment_name'],
+        'model_name': config['model']['name'],
+        'description': config['description'],
+        'parameters': int(model.count_params()),
+        'training_epochs': config['training']['epochs'],
+        'training_time_hours': training_time / 3600,
+        'final_train_accuracy': float(history.history['accuracy'][-1]),
+        'final_val_accuracy': float(history.history['val_accuracy'][-1]),
+        'best_val_accuracy': float(max(history.history['val_accuracy'])),
+        'final_train_top5': float(history.history['top5_accuracy'][-1]),
+        'final_val_top5': float(history.history['val_top5_accuracy'][-1]),
+        'inference_time_ms': avg_inference_time if avg_inference_time else 'N/A',
+        'expected_results': config.get('expected_results', {}),
+    }
+    
+    print("\n" + "="*80)
+    print("RESULTS:")
+    print("="*80)
+    for key, value in results.items():
+        if key not in ['expected_results']:
+            print(f"  {key}: {value}")
+    print("="*80 + "\n")
+    
+    return results
+
+
+def run_all_experiments(experiment_configs: List[str]) -> List[Dict]:
+    """Run all experiments and collect results."""
+    all_results = []
+    
+    for config_path in experiment_configs:
+        print(f"\n{'#'*80}")
+        print(f"# Loading experiment: {config_path}")
+        print(f"{'#'*80}\n")
+        
+        # Load configuration
+        config = load_config(config_path)
+        
+        # Run experiment
+        try:
+            results = train_experiment(config)
+            all_results.append(results)
+            
+            # Save intermediate results
+            results_file = Path('./logs/experiment_results.json')
+            results_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(results_file, 'w') as f:
+                json.dump(all_results, f, indent=2)
+                
+        except Exception as e:
+            print(f"\n❌ Error in experiment {config_path}: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            continue
+    
+    return all_results
+
+
+def generate_comparison_report(results: List[Dict]):
+    """Generate comparison report across all experiments."""
+    print("\n" + "="*80)
+    print("EXPERIMENT COMPARISON REPORT")
+    print("="*80 + "\n")
+    
+    # Sort by validation accuracy
+    sorted_results = sorted(results, key=lambda x: x['best_val_accuracy'], reverse=True)
+    
+    # Print comparison table
+    print(f"{'Model':<20} {'Params (M)':<12} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12} {'Train (hrs)':<12}")
+    print("-" * 80)
+    
+    for result in sorted_results:
+        model = result['model_name']
+        params = result['parameters'] / 1e6
+        val_acc = result['best_val_accuracy'] * 100
+        top5 = result['final_val_top5'] * 100
+        infer_time = result['inference_time_ms'] if isinstance(result['inference_time_ms'], str) else f"{result['inference_time_ms']:.2f}"
+        train_time = result['training_time_hours']
+        
+        print(f"{model:<20} {params:<12.2f} {val_acc:<10.2f} {top5:<10.2f} {infer_time:<12} {train_time:<12.2f}")
+    
+    print("\n" + "="*80)
+    print("WINNER: Best accuracy-efficiency trade-off")
+    print("="*80)
+    
+    # Find winner (paper suggests ViT-Small/16)
+    winner = sorted_results[0]
+    print(f"\nModel: {winner['model_name']}")
+    print(f"Accuracy: {winner['best_val_accuracy']*100:.2f}%")
+    print(f"Parameters: {winner['parameters']/1e6:.2f}M")
+    if winner['inference_time_ms'] != 'N/A':
+        print(f"Inference time: {winner['inference_time_ms']:.2f}ms")
+    print(f"\nDescription: {winner['description']}")
+    
+    # Save report
+    report_file = Path('./logs/comparison_report.txt')
+    with open(report_file, 'w') as f:
+        f.write("EXPERIMENT COMPARISON REPORT\n")
+        f.write("="*80 + "\n\n")
+        f.write(f"{'Model':<20} {'Params (M)':<12} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12} {'Train (hrs)':<12}\n")
+        f.write("-" * 80 + "\n")
+        
+        for result in sorted_results:
+            model = result['model_name']
+            params = result['parameters'] / 1e6
+            val_acc = result['best_val_accuracy'] * 100
+            top5 = result['final_val_top5'] * 100
+            infer_time = result['inference_time_ms'] if isinstance(result['inference_time_ms'], str) else f"{result['inference_time_ms']:.2f}"
+            train_time = result['training_time_hours']
+            
+            f.write(f"{model:<20} {params:<12.2f} {val_acc:<10.2f} {top5:<10.2f} {infer_time:<12} {train_time:<12.2f}\n")
+    
+    print(f"\n✅ Report saved to: {report_file}")
+
+
+def main():
+    """Main execution function."""
+    parser = argparse.ArgumentParser(description='Run Tiny ImageNet experiments')
+    parser.add_argument(
+        '--configs',
+        nargs='+',
+        help='Experiment config files to run (default: all in configs/experiments/)',
+    )
+    parser.add_argument(
+        '--gpu',
+        type=str,
+        default='0',
+        help='GPU device ID (default: 0)',
+    )
+    
+    args = parser.parse_args()
+    
+    # Set GPU
+    gpus = tf.config.list_physical_devices('GPU')
+    if gpus:
+        try:
+            tf.config.set_visible_devices(gpus[int(args.gpu)], 'GPU')
+            tf.config.experimental.set_memory_growth(gpus[int(args.gpu)], True)
+            print(f"✅ Using GPU: {args.gpu}")
+        except:
+            print("⚠️ Could not set GPU, using default")
+    
+    # Get experiment configs
+    if args.configs:
+        experiment_configs = args.configs
+    else:
+        # Run all experiments in configs/experiments/
+        exp_dir = Path('configs/experiments')
+        experiment_configs = sorted(exp_dir.glob('exp*.yaml'))
+        experiment_configs = [str(c) for c in experiment_configs]
+    
+    print(f"\n{'='*80}")
+    print(f"Running {len(experiment_configs)} experiments:")
+    for config in experiment_configs:
+        print(f"  - {config}")
+    print(f"{'='*80}\n")
+    
+    # Run experiments
+    results = run_all_experiments(experiment_configs)
+    
+    # Generate comparison report
+    if results:
+        generate_comparison_report(results)
+        print("\n✅ All experiments completed!")
+    else:
+        print("\n❌ No experiments completed successfully")
+
+
+if __name__ == "__main__":
+    main()

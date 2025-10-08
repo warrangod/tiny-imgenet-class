@@ -7,7 +7,7 @@ with proper preprocessing and augmentation pipelines.
 
 import os
 from pathlib import Path
-from typing import Dict, Tuple, Optional
+from typing import Dict, Tuple, Optional, List
 
 import numpy as np
 import tensorflow as tf
@@ -21,20 +21,24 @@ class TinyImageNetTFDataset:
     def __init__(
         self,
         data_dir: str = "./data",
-        batch_size: int = 32,
-        img_size: Tuple[int, int] = (64, 64),
+        batch_size: int = 128,
+        img_size: Tuple[int, int] = (224, 224),
         cache: bool = True,
         augmentation_config: Optional[Dict] = None,
+        num_classes: Optional[int] = None,
+        selected_classes: Optional[List[int]] = None,
     ):
         """
         Initialize TensorFlow dataset creator.
 
         Args:
             data_dir: Directory containing the dataset
-            batch_size: Batch size for training
-            img_size: Target image size (height, width)
+            batch_size: Batch size for training (paper uses 128)
+            img_size: Target image size (paper uses 224×224 for ViT)
             cache: Whether to cache the dataset in memory
             augmentation_config: Dictionary of augmentation parameters
+            num_classes: Number of classes to use (None = all 200, or specify subset like 30)
+            selected_classes: Specific class indices to use (None = use first num_classes)
         """
         self.data_dir = Path(data_dir)
         self.batch_size = batch_size
@@ -44,18 +48,27 @@ class TinyImageNetTFDataset:
         self.processed_dir = self.data_dir / "processed"
         self.processed_dir.mkdir(parents=True, exist_ok=True)
 
-        self.num_classes = 200  # Tiny ImageNet has 200 classes
+        # Class selection (paper used 30 classes for faster experiments)
+        self.num_classes = num_classes if num_classes is not None else 200
+        self.selected_classes = selected_classes
+        
+        # If num_classes specified but no selected_classes, use first N classes
+        if self.num_classes < 200 and self.selected_classes is None:
+            self.selected_classes = list(range(self.num_classes))
 
-        # Augmentation configuration (based on EDA insights: limited data requires augmentation)
-        # Strategy: Augment training data from 500 samples/class to 10,000 samples/class
+        # Paper's augmentation configuration (Simple & Effective)
+        # Key changes from old approach:
+        # 1. NO dataset multiplication (augmentation_multiplier = 1)
+        # 2. Rotation reduced to ±10° (paper uses 10, not 20)
+        # 3. No vertical flip (not in paper)
+        # 4. Increased color jitter to match paper (0.2 instead of 0.1)
         self.aug_config = augmentation_config or {
             'horizontal_flip': True,
-            'vertical_flip': True,
-            'rotation_degrees': 20,
-            'brightness_delta': 0.1,
-            'contrast_range': (0.9, 1.1),
-            'saturation_range': (0.9, 1.1),
-            'augmentation_multiplier': 20,  # 500 * 20 = 10,000 samples per class
+            'rotation_degrees': 10,  # Paper uses ±10°
+            'brightness_delta': 0.2,  # Paper uses 0.2
+            'contrast_range': (0.8, 1.2),  # Paper uses 0.2 range
+            'saturation_range': (0.8, 1.2),  # Paper uses 0.2 range
+            'augmentation_multiplier': 1,  # ❌ NO MULTIPLICATION! Apply on-the-fly instead
         }
 
     def load_hf_dataset(self) -> Dict:
@@ -74,6 +87,13 @@ class TinyImageNetTFDataset:
     ) -> tf.Tensor:
         """
         Preprocess image with normalization and optional augmentation.
+        
+        Paper's augmentation strategy (Simple & Effective):
+        - Resize to 224×224 (required for ViT)
+        - RandomHorizontalFlip (p=0.5)
+        - RandomRotation (±10°)
+        - ColorJitter (brightness=0.2, contrast=0.2, saturation=0.2)
+        - Normalize with ImageNet stats
 
         Args:
             image: Input image tensor
@@ -82,33 +102,29 @@ class TinyImageNetTFDataset:
         Returns:
             Preprocessed image tensor
         """
-        # Ensure image is the correct size
+        # Resize to target size (224×224 for ViT)
         image = tf.image.resize(image, self.img_size)
 
         if augment:
-            # Random horizontal flip (natural for most objects)
+            # Random horizontal flip (paper uses this)
             if self.aug_config['horizontal_flip']:
                 image = tf.image.random_flip_left_right(image)
 
-            # Random vertical flip (increases augmentation diversity)
-            if self.aug_config['vertical_flip']:
-                image = tf.image.random_flip_up_down(image)
-
-            # Random rotation (helps with rotation invariance)
+            # Random rotation ±10° (paper uses this, not ±20°)
             if self.aug_config['rotation_degrees'] > 0:
                 max_rotation = self.aug_config['rotation_degrees'] * (3.14159 / 180.0)
                 random_angle = tf.random.uniform([], -max_rotation, max_rotation)
                 image = self._rotate_image(image, random_angle)
 
-            # Random brightness adjustment (handles lighting variations)
+            # Color jitter - brightness (paper uses 0.2)
             if self.aug_config['brightness_delta'] > 0:
                 image = tf.image.random_brightness(image, max_delta=self.aug_config['brightness_delta'])
 
-            # Random contrast adjustment (handles exposure variations)
+            # Color jitter - contrast (paper uses 0.2 range)
             contrast_range = self.aug_config['contrast_range']
             image = tf.image.random_contrast(image, lower=contrast_range[0], upper=contrast_range[1])
 
-            # Random saturation adjustment (handles color variations)
+            # Color jitter - saturation (paper uses 0.2 range)
             saturation_range = self.aug_config['saturation_range']
             image = tf.image.random_saturation(image, lower=saturation_range[0], upper=saturation_range[1])
 
@@ -118,9 +134,7 @@ class TinyImageNetTFDataset:
         # Normalize to [0, 1]
         image = tf.cast(image, tf.float32) / 255.0
 
-        # Standardize using ImageNet statistics
-        # EDA insight: Using ImageNet stats as our pixel distribution is similar
-        # Mean RGB from EDA: [123.3, 115.7, 104.4] normalized ≈ [0.48, 0.45, 0.41]
+        # Standardize using ImageNet statistics (paper uses this)
         mean = tf.constant([0.485, 0.456, 0.406])
         std = tf.constant([0.229, 0.224, 0.225])
         image = (image - mean) / std
@@ -177,6 +191,8 @@ class TinyImageNetTFDataset:
     def hf_to_tf_generator(self, hf_dataset, augment: bool = False):
         """
         Generator to convert HuggingFace dataset to TensorFlow format.
+        
+        If selected_classes is specified, only yields samples from those classes.
 
         Args:
             hf_dataset: HuggingFace dataset split
@@ -185,17 +201,52 @@ class TinyImageNetTFDataset:
         Yields:
             Tuple of (image, label)
         """
-        for example in hf_dataset:
+        for sample in hf_dataset:
+            image = sample['image']
+            label = sample['label']
+            
+            # Filter by selected classes if specified
+            if self.selected_classes is not None:
+                if label not in self.selected_classes:
+                    continue
+                # Remap label to 0-indexed for selected classes
+                label = self.selected_classes.index(label)
+            
             # Convert PIL image to numpy array
-            image = np.array(example['image'])
-
-            # Ensure image is RGB (some images might be grayscale)
-            if len(image.shape) == 2:
-                image = np.stack([image] * 3, axis=-1)
-
-            label = example['label']
-
-            yield image, label
+            image_array = np.array(image)
+            
+            # Ensure RGB (some images might be grayscale)
+            if len(image_array.shape) == 2:
+                image_array = np.stack([image_array] * 3, axis=-1)
+            
+            yield image_array, label
+    
+    def filter_dataset_by_classes(self, hf_dataset, selected_classes: List[int]):
+        """
+        Filter HuggingFace dataset to only include selected classes.
+        
+        Paper's approach: Use 30 classes instead of 200 for faster experiments.
+        
+        Args:
+            hf_dataset: HuggingFace dataset split
+            selected_classes: List of class indices to keep
+            
+        Returns:
+            Filtered dataset info (for counting)
+        """
+        filtered_samples = []
+        class_counts = {cls: 0 for cls in selected_classes}
+        
+        for sample in hf_dataset:
+            if sample['label'] in selected_classes:
+                filtered_samples.append(sample)
+                class_counts[sample['label']] += 1
+        
+        return {
+            'total_samples': len(filtered_samples),
+            'class_counts': class_counts,
+            'num_classes': len(selected_classes),
+        }
 
     def create_tf_dataset(
         self,
@@ -206,6 +257,11 @@ class TinyImageNetTFDataset:
     ) -> tf.data.Dataset:
         """
         Create TensorFlow Dataset from HuggingFace dataset.
+        
+        Paper's approach: NO dataset multiplication!
+        - Augmentation happens on-the-fly via random operations
+        - Each epoch sees different augmented versions naturally
+        - Much faster training (no artificial 20x expansion)
 
         Args:
             hf_dataset: HuggingFace dataset split
@@ -225,23 +281,25 @@ class TinyImageNetTFDataset:
             ),
         )
 
-        # Cache the dataset before augmentation for efficiency
+        # Cache the dataset BEFORE augmentation for efficiency
+        # This caches the original images, augmentation happens after
         if self.cache:
             dataset = dataset.cache()
 
-        # For training with augmentation multiplier: repeat dataset to generate more samples
-        # EDA insight: 500 samples/class is limited, so we augment to 10,000 samples/class
-        if augment and self.aug_config.get('augmentation_multiplier', 1) > 1:
-            multiplier = self.aug_config['augmentation_multiplier']
-            dataset = dataset.repeat(multiplier)
+        # ❌ REMOVED: No dataset multiplication!
+        # Paper's approach: Apply augmentation on-the-fly instead of pre-multiplying
+        # Old code (removed):
+        # if augment and self.aug_config.get('augmentation_multiplier', 1) > 1:
+        #     multiplier = self.aug_config['augmentation_multiplier']
+        #     dataset = dataset.repeat(multiplier)
 
-        # Shuffle - important to shuffle AFTER repeat for diversity
+        # Shuffle
         if shuffle:
-            buffer_size = 10000 if not augment else 50000  # Larger buffer for augmented data
+            buffer_size = 10000  # Sufficient for 100K samples
             dataset = dataset.shuffle(buffer_size=buffer_size, reshuffle_each_iteration=True)
 
         # Preprocess images (with augmentation if enabled)
-        # Each repeat will get different augmentation due to random operations
+        # Random augmentation ops ensure different variations each epoch
         dataset = dataset.map(
             lambda img, label: (self.preprocess_image(img, augment), label),
             num_parallel_calls=tf.data.AUTOTUNE,
@@ -262,14 +320,31 @@ class TinyImageNetTFDataset:
     def create_datasets(self) -> Tuple[tf.data.Dataset, tf.data.Dataset]:
         """
         Create train and validation TensorFlow datasets.
+        
+        If num_classes or selected_classes is specified, filters to subset.
 
         Returns:
             Tuple of (train_dataset, val_dataset)
         """
         print("Creating TensorFlow Datasets...")
+        
+        # Print dataset configuration
+        if self.selected_classes is not None:
+            print(f"\n🎯 Using {len(self.selected_classes)} classes (paper approach for faster experiments)")
+            print(f"   Selected classes: {self.selected_classes[:10]}{'...' if len(self.selected_classes) > 10 else ''}")
+        else:
+            print(f"\n📊 Using all {self.num_classes} classes (full dataset)")
 
         # Load HuggingFace dataset
         hf_dataset = self.load_hf_dataset()
+        
+        # Report filtering statistics if using subset
+        if self.selected_classes is not None:
+            train_info = self.filter_dataset_by_classes(hf_dataset['train'], self.selected_classes)
+            val_info = self.filter_dataset_by_classes(hf_dataset['valid'], self.selected_classes)
+            print(f"\n   Training samples: {train_info['total_samples']:,} (filtered from {len(hf_dataset['train']):,})")
+            print(f"   Validation samples: {val_info['total_samples']:,} (filtered from {len(hf_dataset['valid']):,})")
+            print(f"   Samples per class: ~{train_info['total_samples'] // len(self.selected_classes)}")
 
         # Create training dataset (with augmentation)
         print("\nCreating training dataset...")

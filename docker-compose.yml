@@ -1,3 +1,5 @@
+version: '2.3'
+
 services:
   tiny-imagenet-trainer:
     build:
@@ -5,15 +7,7 @@ services:
       dockerfile: Dockerfile
     image: tiny-imagenet-classifier:latest
     container_name: tiny-imagenet-dev
-
-    # GPU configuration (Docker Compose V2)
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
+    runtime: nvidia
 
     # Environment variables
     environment:
@@ -21,9 +15,10 @@ services:
       - TF_FORCE_GPU_ALLOW_GROWTH=true
       - TF_CPP_MIN_LOG_LEVEL=2
 
-    # Volume mounts
+    # Volume mounts - CODE CHANGES REFLECTED IMMEDIATELY!
     volumes:
       - ./src:/app/src
+      - ./scripts:/app/scripts
       - ./notebooks:/app/notebooks
       - ./data:/app/data
       - ./logs:/app/logs

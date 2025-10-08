@@ -37,12 +37,13 @@ def build_basic_cnn(
     Build a basic CNN model for Tiny ImageNet classification.
     
     Architecture:
+    - Initial downsampling for 224×224 inputs (memory optimization)
     - 4 convolutional blocks with increasing filters
     - Each block: Conv2D → BatchNorm → ReLU → MaxPooling
     - Global Average Pooling
     - Dense layers with dropout
     
-    EDA Insight: Small images (64×64) → only 3 pooling layers to preserve spatial info
+    Memory optimization: For 224×224 images, adds initial conv+pool to reduce dimensions
     
     Args:
         input_shape: Input image shape (height, width, channels)
@@ -55,8 +56,18 @@ def build_basic_cnn(
     # Input layer
     inputs = layers.Input(shape=input_shape, name='input')
     
-    # Block 1: 64×64 → 32×32
-    x = layers.Conv2D(64, (3, 3), padding='same', name='block1_conv1')(inputs)
+    # Memory optimization: Initial downsampling for large images (224×224)
+    # This reduces memory usage significantly for large inputs
+    if input_shape[0] > 128:  # If image larger than 128×128
+        x = layers.Conv2D(32, (3, 3), strides=2, padding='same', name='stem_conv')(inputs)
+        x = layers.BatchNormalization(name='stem_bn')(x)
+        x = layers.Activation('relu', name='stem_relu')(x)
+        # Now: 224×224 → 112×112
+    else:
+        x = inputs
+    
+    # Block 1: 112×112 → 56×56 (or 64×64 → 32×32 for small images)
+    x = layers.Conv2D(64, (3, 3), padding='same', name='block1_conv1')(x)
     x = layers.BatchNormalization(name='block1_bn1')(x)
     x = layers.Activation('relu', name='block1_relu1')(x)
     x = layers.Conv2D(64, (3, 3), padding='same', name='block1_conv2')(x)
@@ -370,6 +381,7 @@ class PatchEmbedding(layers.Layer):
     def call(self, images):
         # Get batch size and dimensions
         batch_size = tf.shape(images)[0]
+        height = tf.shape(images)[1]
         
         # Extract patches
         patches = tf.image.extract_patches(
@@ -382,7 +394,7 @@ class PatchEmbedding(layers.Layer):
         
         # Reshape: (batch, num_patches_h, num_patches_w, patch_size*patch_size*channels)
         patch_dims = patches.shape[-1]
-        num_patches = (64 // self.patch_size) ** 2
+        num_patches = (height // self.patch_size) ** 2
         patches = tf.reshape(patches, [batch_size, num_patches, patch_dims])
         
         # Project patches to embed_dim
@@ -401,7 +413,9 @@ class TransformerBlock(layers.Layer):
         self.mlp_dim = mlp_dim
         
         # Multi-head attention
-        self.att = layers.MultiHeadAttention(num_heads=num_heads, key_dim=embed_dim)
+        # key_dim is per-head dimension: embed_dim // num_heads
+        # For ViT-Small: 384 // 6 = 64 per head
+        self.att = layers.MultiHeadAttention(num_heads=num_heads, key_dim=embed_dim // num_heads)
         self.mlp = keras.Sequential([
             layers.Dense(mlp_dim, activation='gelu'),
             layers.Dropout(dropout),
@@ -430,30 +444,37 @@ class TransformerBlock(layers.Layer):
 
 
 def build_vision_transformer(
-    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    input_shape: Tuple[int, int, int] = (224, 224, 3),
     num_classes: int = 200,
-    patch_size: int = 8,
-    embed_dim: int = 256,
-    num_heads: int = 8,
-    num_blocks: int = 6,
-    mlp_dim: int = 512,
+    patch_size: int = 16,
+    embed_dim: int = 768,
+    num_heads: int = 12,
+    num_blocks: int = 12,
+    mlp_dim: int = 3072,
     dropout: float = 0.1,
 ) -> Model:
     """
     Build Vision Transformer (ViT) model from scratch.
     
-    Architecture:
-    - Patch embedding (8×8 patches for 64×64 images → 64 patches)
+    Architecture (paper-accurate):
+    - Patch embedding (16×16 patches for 224×224 images → 196 patches)
     - Positional embeddings
     - Transformer encoder blocks
     - Classification head
     
-    EDA Insight: Small images (64×64) → use small patch size (8×8)
+    Paper Configuration (ViT-Base/16):
+    - Input: 224×224×3
+    - Patch size: 16×16
+    - Embed dim: 768
+    - Num heads: 12
+    - Num blocks: 12
+    - MLP dim: 3072
+    - Parameters: ~85.82M
     
     Args:
-        input_shape: Input image shape
+        input_shape: Input image shape (default: 224×224 for ViT)
         num_classes: Number of output classes
-        patch_size: Size of image patches
+        patch_size: Size of image patches (paper uses 16)
         embed_dim: Embedding dimension
         num_heads: Number of attention heads
         num_blocks: Number of transformer blocks
@@ -467,7 +488,7 @@ def build_vision_transformer(
     inputs = layers.Input(shape=input_shape, name='input')
     
     # Patch embedding
-    num_patches = (input_shape[0] // patch_size) ** 2  # 64/8 = 8, so 8*8 = 64 patches
+    num_patches = (input_shape[0] // patch_size) ** 2  # 224/16 = 14, so 14*14 = 196 patches
     patches = PatchEmbedding(patch_size, embed_dim, name='patch_embedding')(inputs)
     
     # Positional embeddings
@@ -492,12 +513,10 @@ def build_vision_transformer(
             name=f'transformer_block_{i}'
         )(x)
     
-    # Classification head
+    # Classification head (paper-accurate: LayerNorm → GlobalAvgPool → Dense)
     x = layers.LayerNormalization(epsilon=1e-6, name='head_layernorm')(x)
     x = layers.GlobalAveragePooling1D(name='global_avg_pool')(x)  # Average over patches
-    x = layers.Dropout(dropout, name='head_dropout1')(x)
-    x = layers.Dense(mlp_dim, activation='gelu', name='head_dense')(x)
-    x = layers.Dropout(dropout, name='head_dropout2')(x)
+    x = layers.Dropout(dropout, name='head_dropout')(x)
     outputs = layers.Dense(num_classes, activation='softmax', name='predictions')(x)
     
     # Create model
@@ -506,13 +525,123 @@ def build_vision_transformer(
     return model
 
 
+def build_vit_tiny_16(
+    input_shape: Tuple[int, int, int] = (224, 224, 3),
+    num_classes: int = 200,
+) -> Model:
+    """
+    Build ViT-Tiny/16 model (Paper's smallest ViT variant).
+    
+    Paper Specifications:
+    - Parameters: 5.53M
+    - Patch size: 16×16
+    - Embed dim: 192
+    - Num heads: 3
+    - Num blocks: 12
+    - MLP dim: 768
+    - Expected accuracy: ~86%
+    - Inference time: ~5ms
+    
+    Args:
+        input_shape: Input image shape (224×224×3)
+        num_classes: Number of output classes
+        
+    Returns:
+        Keras Model
+    """
+    return build_vision_transformer(
+        input_shape=input_shape,
+        num_classes=num_classes,
+        patch_size=16,
+        embed_dim=192,
+        num_heads=3,
+        num_blocks=12,
+        mlp_dim=768,
+        dropout=0.1,
+    )
+
+
+def build_vit_small_16(
+    input_shape: Tuple[int, int, int] = (224, 224, 3),
+    num_classes: int = 200,
+) -> Model:
+    """
+    Build ViT-Small/16 model (Paper's winner - best accuracy-efficiency trade-off).
+    
+    Paper Specifications:
+    - Parameters: 21.68M
+    - Patch size: 16×16
+    - Embed dim: 384
+    - Num heads: 6
+    - Num blocks: 12
+    - MLP dim: 1536
+    - Expected accuracy: ~88.73%
+    - Inference time: ~5.02ms
+    - Winner of paper's study!
+    
+    Args:
+        input_shape: Input image shape (224×224×3)
+        num_classes: Number of output classes
+        
+    Returns:
+        Keras Model
+    """
+    return build_vision_transformer(
+        input_shape=input_shape,
+        num_classes=num_classes,
+        patch_size=16,
+        embed_dim=384,
+        num_heads=6,
+        num_blocks=12,
+        mlp_dim=1536,
+        dropout=0.1,
+    )
+
+
+def build_vit_base_16(
+    input_shape: Tuple[int, int, int] = (224, 224, 3),
+    num_classes: int = 200,
+) -> Model:
+    """
+    Build ViT-Base/16 model (Paper's target reference model).
+    
+    Paper Specifications:
+    - Parameters: 85.82M
+    - Patch size: 16×16
+    - Embed dim: 768
+    - Num heads: 12
+    - Num blocks: 12
+    - MLP dim: 3072
+    - Expected accuracy: Target reference
+    - Inference time: ~9.35ms
+    - Highest accuracy in paper
+    
+    Args:
+        input_shape: Input image shape (224×224×3)
+        num_classes: Number of output classes
+        
+    Returns:
+        Keras Model
+    """
+    return build_vision_transformer(
+        input_shape=input_shape,
+        num_classes=num_classes,
+        patch_size=16,
+        embed_dim=768,
+        num_heads=12,
+        num_blocks=12,
+        mlp_dim=3072,
+        dropout=0.1,
+    )
+
+
 # ============================================================================
 # MODEL FACTORY
 # ============================================================================
 
 def get_model(
     model_name: str,
-    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    input_shape: Tuple[int, int, int] = (224, 224, 3),
     num_classes: int = 200,
     **kwargs
 ) -> Model:
@@ -520,8 +649,8 @@ def get_model(
     Factory function to get a model by name.
 
     Args:
-        model_name: Name of the model ('basic_cnn', 'resnet18', 'resnet50', 'vit')
-        input_shape: Input image shape
+        model_name: Name of the model
+        input_shape: Input image shape (224×224 for ViTs, flexible for CNNs)
         num_classes: Number of output classes
         **kwargs: Additional arguments for specific models
 
@@ -530,6 +659,14 @@ def get_model(
 
     Raises:
         ValueError: If model_name is not recognized
+        
+    Available models:
+        - 'basic_cnn': Simple CNN baseline (~3-5M params)
+        - 'resnet18': ResNet-18 from scratch (~11M params)
+        - 'resnet50': ResNet-50 from scratch (~23-25M params)
+        - 'vit' or 'vit_base_16': ViT-Base/16 (~86M params, paper's target)
+        - 'vit_tiny_16': ViT-Tiny/16 (~5.5M params, smallest ViT)
+        - 'vit_small_16': ViT-Small/16 (~22M params, paper's winner)
     """
     model_name = model_name.lower()
 
@@ -542,10 +679,17 @@ def get_model(
         return build_resnet18(input_shape, num_classes)
     elif model_name == 'resnet50':
         return build_resnet50(input_shape, num_classes)
-    elif model_name in ['vit', 'vision_transformer']:
-        return build_vision_transformer(input_shape, num_classes, **filtered_kwargs)
+    elif model_name == 'vit_tiny_16':
+        return build_vit_tiny_16(input_shape, num_classes)
+    elif model_name == 'vit_small_16':
+        return build_vit_small_16(input_shape, num_classes)
+    elif model_name in ['vit', 'vit_base_16', 'vision_transformer']:
+        return build_vit_base_16(input_shape, num_classes)
     else:
-        raise ValueError(f"Unknown model: {model_name}. Choose from: 'basic_cnn', 'resnet18', 'resnet50', 'vit'")
+        raise ValueError(
+            f"Unknown model: {model_name}. Choose from: "
+            f"'basic_cnn', 'resnet18', 'resnet50', 'vit_tiny_16', 'vit_small_16', 'vit_base_16'"
+        )
 
 
 # ============================================================================
@@ -577,10 +721,12 @@ if __name__ == "__main__":
     
     # Build all models
     models = {
-        'Basic CNN': get_model('basic_cnn'),
-        'ResNet18': get_model('resnet18'),
-        'ResNet50': get_model('resnet50'),
-        'Vision Transformer': get_model('vit'),
+        'Basic CNN': get_model('basic_cnn', input_shape=(224, 224, 3)),
+        'ResNet-18': get_model('resnet18', input_shape=(224, 224, 3)),
+        'ResNet-50': get_model('resnet50', input_shape=(224, 224, 3)),
+        'ViT-Tiny/16': get_model('vit_tiny_16'),
+        'ViT-Small/16': get_model('vit_small_16'),
+        'ViT-Base/16': get_model('vit_base_16'),
     }
     
     # Print summaries

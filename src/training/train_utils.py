@@ -73,6 +73,72 @@ def create_train_test_split(
 # CALLBACKS
 # ============================================================================
 
+def get_lr_schedule_callback(
+    schedule_type: str = 'step',
+    initial_lr: float = 0.1,
+    decay_epochs: Optional[List[int]] = None,
+    decay_factor: float = 0.1,
+    **kwargs
+) -> Optional[callbacks.Callback]:
+    """
+    Get learning rate schedule callback.
+    
+    Paper uses step decay: LR decays by 0.1 at epochs [100, 150]
+    
+    Args:
+        schedule_type: Type of schedule ('step', 'cosine', 'exponential', 'none')
+        initial_lr: Initial learning rate
+        decay_epochs: Epochs at which to decay LR (for step schedule)
+        decay_factor: Factor to decay LR by
+        **kwargs: Additional schedule arguments
+        
+    Returns:
+        LR schedule callback or None
+    """
+    if schedule_type == 'none':
+        return None
+    
+    if schedule_type == 'step':
+        # Step decay at specific epochs (paper's approach)
+        if decay_epochs is None:
+            decay_epochs = [100, 150]  # Paper's default
+        
+        def lr_schedule(epoch, lr):
+            """Step decay schedule"""
+            if epoch in decay_epochs:
+                return lr * decay_factor
+            return lr
+        
+        return callbacks.LearningRateScheduler(lr_schedule, verbose=1)
+    
+    elif schedule_type == 'exponential':
+        # Exponential decay
+        decay_rate = kwargs.get('decay_rate', 0.96)
+        decay_steps = kwargs.get('decay_steps', 10)
+        
+        def lr_schedule(epoch, lr):
+            """Exponential decay"""
+            if epoch % decay_steps == 0 and epoch > 0:
+                return lr * decay_rate
+            return lr
+        
+        return callbacks.LearningRateScheduler(lr_schedule, verbose=1)
+    
+    elif schedule_type == 'cosine':
+        # Cosine annealing (smooth decay)
+        epochs = kwargs.get('epochs', 200)
+        eta_min = kwargs.get('eta_min', 1e-6)
+        
+        def lr_schedule(epoch, lr):
+            """Cosine annealing"""
+            return eta_min + (initial_lr - eta_min) * (1 + np.cos(np.pi * epoch / epochs)) / 2
+        
+        return callbacks.LearningRateScheduler(lr_schedule, verbose=1)
+    
+    else:
+        raise ValueError(f"Unknown schedule type: {schedule_type}")
+
+
 def create_callbacks(
     model_name: str,
     checkpoint_dir: str = './checkpoints',
@@ -82,6 +148,10 @@ def create_callbacks(
     reduce_lr_patience: int = 5,
     reduce_lr_factor: float = 0.5,
     save_best_only: bool = True,
+    lr_schedule_type: str = 'none',
+    initial_lr: float = 0.1,
+    lr_decay_epochs: Optional[List[int]] = None,
+    lr_decay_factor: float = 0.1,
 ) -> List[callbacks.Callback]:
     """
     Create training callbacks for logging and checkpointing.
@@ -93,7 +163,8 @@ def create_callbacks(
     2. TensorBoard - Log training metrics
     3. CSVLogger - Save metrics to CSV
     4. EarlyStopping - Stop when no improvement
-    5. ReduceLROnPlateau - Reduce LR when plateauing
+    5. LRSchedule (optional) - Step decay or cosine annealing
+    6. ReduceLROnPlateau (optional) - Reduce LR when plateauing
     
     Args:
         model_name: Name of the model (for directory structure)
@@ -101,9 +172,13 @@ def create_callbacks(
         log_dir: Directory for logs
         monitor_metric: Metric to monitor for callbacks
         early_stopping_patience: Epochs to wait before early stopping
-        reduce_lr_patience: Epochs to wait before reducing LR
+        reduce_lr_patience: Epochs to wait before reducing LR (if no LR schedule)
         reduce_lr_factor: Factor to reduce LR by
         save_best_only: Whether to save only the best model
+        lr_schedule_type: Type of LR schedule ('step', 'cosine', 'none')
+        initial_lr: Initial learning rate (for LR schedule)
+        lr_decay_epochs: Epochs to decay LR (for step schedule)
+        lr_decay_factor: Factor to decay LR by (for step schedule)
         
     Returns:
         List of Keras callbacks
@@ -154,26 +229,35 @@ def create_callbacks(
         verbose=1,
     )
     
-    # 5. ReduceLROnPlateau - Reduce learning rate when plateauing
-    # EDA insight: Fine-tune when loss plateaus
-    reduce_lr_callback = callbacks.ReduceLROnPlateau(
-        monitor=monitor_metric,
-        factor=reduce_lr_factor,
-        patience=reduce_lr_patience,
-        mode='max' if 'accuracy' in monitor_metric else 'min',
-        min_lr=1e-7,
-        verbose=1,
-    )
-    
-    # 6. ProgbarLogger - Progress bar (built-in, added for completeness)
-    
+    # Build callback list
     callback_list = [
         checkpoint_callback,
         tensorboard_callback,
         csv_callback,
         early_stopping_callback,
-        reduce_lr_callback,
     ]
+    
+    # 5. LR Schedule (paper uses step decay, not ReduceLROnPlateau)
+    if lr_schedule_type != 'none':
+        lr_schedule_callback = get_lr_schedule_callback(
+            schedule_type=lr_schedule_type,
+            initial_lr=initial_lr,
+            decay_epochs=lr_decay_epochs,
+            decay_factor=lr_decay_factor,
+        )
+        if lr_schedule_callback:
+            callback_list.append(lr_schedule_callback)
+    else:
+        # 6. ReduceLROnPlateau - Only if no LR schedule specified
+        reduce_lr_callback = callbacks.ReduceLROnPlateau(
+            monitor=monitor_metric,
+            factor=reduce_lr_factor,
+            patience=reduce_lr_patience,
+            mode='max' if 'accuracy' in monitor_metric else 'min',
+            min_lr=1e-7,
+            verbose=1,
+        )
+        callback_list.append(reduce_lr_callback)
     
     return callback_list
 
@@ -185,14 +269,20 @@ def create_callbacks(
 def get_optimizer(
     optimizer_name: str = 'adam',
     learning_rate: float = 0.001,
+    momentum: float = 0.9,
+    weight_decay: float = 0.0,
     **kwargs
 ) -> optimizers.Optimizer:
     """
     Get optimizer with specified configuration.
     
+    Paper uses SGD with momentum=0.9 and weight_decay=5e-4
+    
     Args:
         optimizer_name: Name of optimizer ('adam', 'sgd', 'adamw')
         learning_rate: Initial learning rate
+        momentum: Momentum factor (for SGD)
+        weight_decay: Weight decay (L2 regularization)
         **kwargs: Additional optimizer arguments
         
     Returns:
@@ -201,11 +291,24 @@ def get_optimizer(
     optimizer_name = optimizer_name.lower()
     
     if optimizer_name == 'adam':
-        return optimizers.Adam(learning_rate=learning_rate, **kwargs)
+        return optimizers.Adam(
+            learning_rate=learning_rate,
+            weight_decay=weight_decay if weight_decay > 0 else None,
+            **kwargs
+        )
     elif optimizer_name == 'sgd':
-        return optimizers.SGD(learning_rate=learning_rate, momentum=0.9, **kwargs)
+        return optimizers.SGD(
+            learning_rate=learning_rate,
+            momentum=momentum,
+            weight_decay=weight_decay if weight_decay > 0 else None,
+            **kwargs
+        )
     elif optimizer_name == 'adamw':
-        return optimizers.AdamW(learning_rate=learning_rate, **kwargs)
+        return optimizers.AdamW(
+            learning_rate=learning_rate,
+            weight_decay=weight_decay,
+            **kwargs
+        )
     else:
         raise ValueError(f"Unknown optimizer: {optimizer_name}")
 
