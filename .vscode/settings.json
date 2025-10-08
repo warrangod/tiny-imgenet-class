@@ -1,0 +1,44 @@
+{
+  // Jupyter configuration for remote server
+  "jupyter.jupyterServerType": "remote",
+
+  // Python interpreter inside Docker container
+  "python.defaultInterpreterPath": "/app/.venv/bin/python",
+  "python.terminal.activateEnvironment": true,
+
+  // Python analysis
+  "python.analysis.extraPaths": [
+    "${workspaceFolder}/src"
+  ],
+  "python.analysis.autoImportCompletions": true,
+
+  // File exclusions for performance
+  "files.watcherExclude": {
+    "**/data/**": true,
+    "**/logs/**": true,
+    "**/.venv/**": true,
+    "**/checkpoints/**": true,
+    "**/__pycache__/**": true,
+    "**/.ipynb_checkpoints/**": true
+  },
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/.pytest_cache": true,
+    "**/.ipynb_checkpoints": true
+  },
+
+  // Notebook formatting
+  "notebook.formatOnSave.enabled": true,
+  "notebook.codeActionsOnSave": {
+    "source.organizeImports": "explicit"
+  },
+
+  // Python formatting
+  "[python]": {
+    "editor.formatOnSave": true,
+    "editor.defaultFormatter": "ms-python.black-formatter",
+    "editor.codeActionsOnSave": {
+      "source.organizeImports": "explicit"
+    }
+  }
+}

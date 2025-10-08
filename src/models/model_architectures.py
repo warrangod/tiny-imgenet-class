@@ -1,0 +1,595 @@
+"""
+Model Architectures for Tiny ImageNet Classification
+
+This module defines four model architectures using TensorFlow Keras Functional API:
+1. Basic CNN - Simple baseline convolutional neural network
+2. ResNet18 - Lighter residual network with basic blocks (from scratch, no pretrained weights)
+3. ResNet50 - Deep residual network with bottleneck blocks (from scratch, no pretrained weights)
+4. Vision Transformer (ViT) - Transformer-based architecture
+
+All models are designed for:
+- Input: 64×64×3 images (Tiny ImageNet)
+- Output: 200 classes
+- Training from scratch (no pretrained weights)
+
+Design decisions based on EDA insights:
+- Small image size (64×64) → limit downsampling
+- Limited data (500/class original) → strong regularization
+- 200 classes → sufficient model capacity
+"""
+
+from typing import Optional, Tuple
+
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import Model, layers
+
+# ============================================================================
+# 1. BASIC CNN MODEL
+# ============================================================================
+
+def build_basic_cnn(
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+    dropout_rate: float = 0.5,
+) -> Model:
+    """
+    Build a basic CNN model for Tiny ImageNet classification.
+    
+    Architecture:
+    - 4 convolutional blocks with increasing filters
+    - Each block: Conv2D → BatchNorm → ReLU → MaxPooling
+    - Global Average Pooling
+    - Dense layers with dropout
+    
+    EDA Insight: Small images (64×64) → only 3 pooling layers to preserve spatial info
+    
+    Args:
+        input_shape: Input image shape (height, width, channels)
+        num_classes: Number of output classes
+        dropout_rate: Dropout rate for regularization
+        
+    Returns:
+        Keras Model
+    """
+    # Input layer
+    inputs = layers.Input(shape=input_shape, name='input')
+    
+    # Block 1: 64×64 → 32×32
+    x = layers.Conv2D(64, (3, 3), padding='same', name='block1_conv1')(inputs)
+    x = layers.BatchNormalization(name='block1_bn1')(x)
+    x = layers.Activation('relu', name='block1_relu1')(x)
+    x = layers.Conv2D(64, (3, 3), padding='same', name='block1_conv2')(x)
+    x = layers.BatchNormalization(name='block1_bn2')(x)
+    x = layers.Activation('relu', name='block1_relu2')(x)
+    x = layers.MaxPooling2D((2, 2), name='block1_pool')(x)
+    x = layers.Dropout(0.2, name='block1_dropout')(x)
+    
+    # Block 2: 32×32 → 16×16
+    x = layers.Conv2D(128, (3, 3), padding='same', name='block2_conv1')(x)
+    x = layers.BatchNormalization(name='block2_bn1')(x)
+    x = layers.Activation('relu', name='block2_relu1')(x)
+    x = layers.Conv2D(128, (3, 3), padding='same', name='block2_conv2')(x)
+    x = layers.BatchNormalization(name='block2_bn2')(x)
+    x = layers.Activation('relu', name='block2_relu2')(x)
+    x = layers.MaxPooling2D((2, 2), name='block2_pool')(x)
+    x = layers.Dropout(0.3, name='block2_dropout')(x)
+    
+    # Block 3: 16×16 → 8×8
+    x = layers.Conv2D(256, (3, 3), padding='same', name='block3_conv1')(x)
+    x = layers.BatchNormalization(name='block3_bn1')(x)
+    x = layers.Activation('relu', name='block3_relu1')(x)
+    x = layers.Conv2D(256, (3, 3), padding='same', name='block3_conv2')(x)
+    x = layers.BatchNormalization(name='block3_bn2')(x)
+    x = layers.Activation('relu', name='block3_relu2')(x)
+    x = layers.MaxPooling2D((2, 2), name='block3_pool')(x)
+    x = layers.Dropout(0.4, name='block3_dropout')(x)
+    
+    # Block 4: 8×8 (no pooling to preserve information)
+    x = layers.Conv2D(512, (3, 3), padding='same', name='block4_conv1')(x)
+    x = layers.BatchNormalization(name='block4_bn1')(x)
+    x = layers.Activation('relu', name='block4_relu1')(x)
+    x = layers.Conv2D(512, (3, 3), padding='same', name='block4_conv2')(x)
+    x = layers.BatchNormalization(name='block4_bn2')(x)
+    x = layers.Activation('relu', name='block4_relu2')(x)
+    x = layers.Dropout(0.4, name='block4_dropout')(x)
+    
+    # Global pooling and classification
+    x = layers.GlobalAveragePooling2D(name='global_avg_pool')(x)
+    x = layers.Dense(512, activation='relu', name='fc1')(x)
+    x = layers.BatchNormalization(name='fc1_bn')(x)
+    x = layers.Dropout(dropout_rate, name='fc1_dropout')(x)
+    x = layers.Dense(256, activation='relu', name='fc2')(x)
+    x = layers.Dropout(dropout_rate, name='fc2_dropout')(x)
+    
+    # Output layer
+    outputs = layers.Dense(num_classes, activation='softmax', name='predictions')(x)
+    
+    # Create model
+    model = Model(inputs=inputs, outputs=outputs, name='BasicCNN')
+    
+    return model
+
+
+# ============================================================================
+# 2. RESNET MODELS (FROM SCRATCH)
+# ============================================================================
+
+def basic_residual_block(
+    x: tf.Tensor,
+    filters: int,
+    kernel_size: int = 3,
+    stride: int = 1,
+    conv_shortcut: bool = False,
+    name: Optional[str] = None
+) -> tf.Tensor:
+    """
+    Basic residual block for ResNet18/34 (2 conv layers).
+    
+    Architecture:
+    - Conv2D(3x3) → BatchNorm → ReLU
+    - Conv2D(3x3) → BatchNorm
+    - Add shortcut → ReLU
+    
+    Args:
+        x: Input tensor
+        filters: Number of filters
+        kernel_size: Kernel size for conv layers
+        stride: Stride for first conv layer
+        conv_shortcut: Whether to use convolution in shortcut
+        name: Block name prefix
+        
+    Returns:
+        Output tensor
+    """
+    if conv_shortcut:
+        shortcut = layers.Conv2D(
+            filters, 1, strides=stride, name=name + '_0_conv'
+        )(x)
+        shortcut = layers.BatchNormalization(name=name + '_0_bn')(shortcut)
+    else:
+        shortcut = x
+    
+    # Main path: Conv → BN → ReLU → Conv → BN
+    x = layers.Conv2D(filters, kernel_size, strides=stride, padding='same', name=name + '_1_conv')(x)
+    x = layers.BatchNormalization(name=name + '_1_bn')(x)
+    x = layers.Activation('relu', name=name + '_1_relu')(x)
+    
+    x = layers.Conv2D(filters, kernel_size, padding='same', name=name + '_2_conv')(x)
+    x = layers.BatchNormalization(name=name + '_2_bn')(x)
+    
+    # Add shortcut
+    x = layers.Add(name=name + '_add')([shortcut, x])
+    x = layers.Activation('relu', name=name + '_out')(x)
+    
+    return x
+
+
+def bottleneck_residual_block(
+    x: tf.Tensor,
+    filters: int,
+    kernel_size: int = 3,
+    stride: int = 1,
+    conv_shortcut: bool = False,
+    name: Optional[str] = None
+) -> tf.Tensor:
+    """
+    Bottleneck residual block for ResNet50/101/152 (3 conv layers).
+    
+    Architecture:
+    - Conv2D(1x1) → BatchNorm → ReLU (dimension reduction)
+    - Conv2D(3x3) → BatchNorm → ReLU
+    - Conv2D(1x1) → BatchNorm (dimension expansion, 4x filters)
+    - Add shortcut → ReLU
+    
+    Args:
+        x: Input tensor
+        filters: Number of filters (output will be 4*filters)
+        kernel_size: Kernel size for conv layers
+        stride: Stride for first conv layer
+        conv_shortcut: Whether to use convolution in shortcut
+        name: Block name prefix
+        
+    Returns:
+        Output tensor
+    """
+    if conv_shortcut:
+        shortcut = layers.Conv2D(
+            4 * filters, 1, strides=stride, name=name + '_0_conv'
+        )(x)
+        shortcut = layers.BatchNormalization(name=name + '_0_bn')(shortcut)
+    else:
+        shortcut = x
+    
+    # Main path: 1x1 → 3x3 → 1x1 (bottleneck)
+    x = layers.Conv2D(filters, 1, strides=stride, name=name + '_1_conv')(x)
+    x = layers.BatchNormalization(name=name + '_1_bn')(x)
+    x = layers.Activation('relu', name=name + '_1_relu')(x)
+    
+    x = layers.Conv2D(filters, kernel_size, padding='same', name=name + '_2_conv')(x)
+    x = layers.BatchNormalization(name=name + '_2_bn')(x)
+    x = layers.Activation('relu', name=name + '_2_relu')(x)
+    
+    x = layers.Conv2D(4 * filters, 1, name=name + '_3_conv')(x)
+    x = layers.BatchNormalization(name=name + '_3_bn')(x)
+    
+    # Add shortcut
+    x = layers.Add(name=name + '_add')([shortcut, x])
+    x = layers.Activation('relu', name=name + '_out')(x)
+    
+    return x
+
+
+def resnet_stack(
+    x: tf.Tensor,
+    filters: int,
+    blocks: int,
+    stride: int = 2,
+    use_bottleneck: bool = False,
+    name: Optional[str] = None
+) -> tf.Tensor:
+    """
+    Stack of residual blocks.
+    
+    Args:
+        x: Input tensor
+        filters: Number of filters
+        blocks: Number of blocks in stack
+        stride: Stride for first block
+        use_bottleneck: Use bottleneck blocks (ResNet50+) or basic blocks (ResNet18/34)
+        name: Stack name prefix
+        
+    Returns:
+        Output tensor
+    """
+    block_fn = bottleneck_residual_block if use_bottleneck else basic_residual_block
+    
+    x = block_fn(x, filters, stride=stride, conv_shortcut=True, name=name + '_block1')
+    for i in range(2, blocks + 1):
+        x = block_fn(x, filters, name=name + f'_block{i}')
+    return x
+
+
+def build_resnet18(
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+) -> Model:
+    """
+    Build ResNet18 model from scratch (no pretrained weights).
+    
+    Architecture adapted for 64×64 images:
+    - Modified first conv layer (3×3 kernel with stride=1 instead of 7×7 with stride=2)
+    - ResNet18 structure: [2, 2, 2, 2] basic blocks
+    - Basic blocks: 2 conv layers each (no bottleneck)
+    - No pretrained weights (train from scratch as per assignment)
+    
+    ResNet18 vs ResNet50:
+    - Fewer parameters (~11M vs ~23M)
+    - Faster training
+    - Less prone to overfitting on small datasets
+    - Good baseline for 64×64 images
+    
+    EDA Insight: 64×64 images are small → reduce initial downsampling, simpler model
+    
+    Args:
+        input_shape: Input image shape
+        num_classes: Number of output classes
+        
+    Returns:
+        Keras Model
+    """
+    # Input layer
+    inputs = layers.Input(shape=input_shape, name='input')
+    
+    # Initial conv layer (modified for 64×64 images)
+    # Standard ResNet uses 7×7 kernel with stride 2, we use 3×3 with stride 1
+    x = layers.Conv2D(64, 3, strides=1, padding='same', name='conv1_conv')(inputs)
+    x = layers.BatchNormalization(name='conv1_bn')(x)
+    x = layers.Activation('relu', name='conv1_relu')(x)
+    x = layers.MaxPooling2D(3, strides=2, padding='same', name='pool1_pool')(x)
+    
+    # ResNet18 blocks: [2, 2, 2, 2] basic blocks with [64, 128, 256, 512] filters
+    x = resnet_stack(x, 64, 2, stride=1, use_bottleneck=False, name='conv2')   # 32×32
+    x = resnet_stack(x, 128, 2, use_bottleneck=False, name='conv3')             # 16×16
+    x = resnet_stack(x, 256, 2, use_bottleneck=False, name='conv4')             # 8×8
+    x = resnet_stack(x, 512, 2, use_bottleneck=False, name='conv5')             # 4×4
+    
+    # Classification head
+    x = layers.GlobalAveragePooling2D(name='avg_pool')(x)
+    x = layers.Dropout(0.5, name='dropout')(x)
+    outputs = layers.Dense(num_classes, activation='softmax', name='predictions')(x)
+    
+    # Create model
+    model = Model(inputs=inputs, outputs=outputs, name='ResNet18')
+    
+    return model
+
+
+def build_resnet50(
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+) -> Model:
+    """
+    Build ResNet50 model from scratch (no pretrained weights).
+    
+    Architecture adapted for 64×64 images:
+    - Modified first conv layer (3×3 kernel with stride=1 instead of 7×7 with stride=2)
+    - Standard ResNet50 structure: [3, 4, 6, 3] bottleneck blocks
+    - Bottleneck blocks: 3 conv layers each (1×1 → 3×3 → 1×1)
+    - No pretrained weights (train from scratch as per assignment)
+    
+    EDA Insight: 64×64 images are small → reduce initial downsampling
+    
+    Args:
+        input_shape: Input image shape
+        num_classes: Number of output classes
+        
+    Returns:
+        Keras Model
+    """
+    # Input layer
+    inputs = layers.Input(shape=input_shape, name='input')
+    
+    # Initial conv layer (modified for 64×64 images)
+    # Standard ResNet uses 7×7 kernel with stride 2, we use 3×3 with stride 1
+    x = layers.Conv2D(64, 3, strides=1, padding='same', name='conv1_conv')(inputs)
+    x = layers.BatchNormalization(name='conv1_bn')(x)
+    x = layers.Activation('relu', name='conv1_relu')(x)
+    x = layers.MaxPooling2D(3, strides=2, padding='same', name='pool1_pool')(x)
+    
+    # ResNet50 blocks: [3, 4, 6, 3] bottleneck blocks with [64, 128, 256, 512] filters
+    x = resnet_stack(x, 64, 3, stride=1, use_bottleneck=True, name='conv2')  # 32×32
+    x = resnet_stack(x, 128, 4, use_bottleneck=True, name='conv3')            # 16×16
+    x = resnet_stack(x, 256, 6, use_bottleneck=True, name='conv4')            # 8×8
+    x = resnet_stack(x, 512, 3, use_bottleneck=True, name='conv5')            # 4×4
+    
+    # Classification head
+    x = layers.GlobalAveragePooling2D(name='avg_pool')(x)
+    x = layers.Dropout(0.5, name='dropout')(x)
+    outputs = layers.Dense(num_classes, activation='softmax', name='predictions')(x)
+    
+    # Create model
+    model = Model(inputs=inputs, outputs=outputs, name='ResNet50')
+    
+    return model
+
+
+# ============================================================================
+# 3. VISION TRANSFORMER (ViT) MODEL
+# ============================================================================
+
+class PatchEmbedding(layers.Layer):
+    """Convert image to patches and embed them."""
+    
+    def __init__(self, patch_size: int = 8, embed_dim: int = 256, **kwargs):
+        super().__init__(**kwargs)
+        self.patch_size = patch_size
+        self.embed_dim = embed_dim
+        self.projection = layers.Dense(embed_dim)
+        
+    def call(self, images):
+        # Get batch size and dimensions
+        batch_size = tf.shape(images)[0]
+        
+        # Extract patches
+        patches = tf.image.extract_patches(
+            images=images,
+            sizes=[1, self.patch_size, self.patch_size, 1],
+            strides=[1, self.patch_size, self.patch_size, 1],
+            rates=[1, 1, 1, 1],
+            padding='VALID'
+        )
+        
+        # Reshape: (batch, num_patches_h, num_patches_w, patch_size*patch_size*channels)
+        patch_dims = patches.shape[-1]
+        num_patches = (64 // self.patch_size) ** 2
+        patches = tf.reshape(patches, [batch_size, num_patches, patch_dims])
+        
+        # Project patches to embed_dim
+        embeddings = self.projection(patches)
+        
+        return embeddings
+
+
+class TransformerBlock(layers.Layer):
+    """Transformer encoder block."""
+    
+    def __init__(self, embed_dim: int, num_heads: int, mlp_dim: int, dropout: float = 0.1, **kwargs):
+        super().__init__(**kwargs)
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.mlp_dim = mlp_dim
+        
+        # Multi-head attention
+        self.att = layers.MultiHeadAttention(num_heads=num_heads, key_dim=embed_dim)
+        self.mlp = keras.Sequential([
+            layers.Dense(mlp_dim, activation='gelu'),
+            layers.Dropout(dropout),
+            layers.Dense(embed_dim),
+            layers.Dropout(dropout),
+        ])
+        
+        self.layernorm1 = layers.LayerNormalization(epsilon=1e-6)
+        self.layernorm2 = layers.LayerNormalization(epsilon=1e-6)
+        self.dropout1 = layers.Dropout(dropout)
+        self.dropout2 = layers.Dropout(dropout)
+        
+    def call(self, inputs, training=None):
+        # Multi-head attention with residual
+        x1 = self.layernorm1(inputs)
+        attention_output = self.att(x1, x1)
+        attention_output = self.dropout1(attention_output, training=training)
+        x2 = inputs + attention_output
+        
+        # MLP with residual
+        x3 = self.layernorm2(x2)
+        mlp_output = self.mlp(x3, training=training)
+        x3 = x2 + mlp_output
+        
+        return x3
+
+
+def build_vision_transformer(
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+    patch_size: int = 8,
+    embed_dim: int = 256,
+    num_heads: int = 8,
+    num_blocks: int = 6,
+    mlp_dim: int = 512,
+    dropout: float = 0.1,
+) -> Model:
+    """
+    Build Vision Transformer (ViT) model from scratch.
+    
+    Architecture:
+    - Patch embedding (8×8 patches for 64×64 images → 64 patches)
+    - Positional embeddings
+    - Transformer encoder blocks
+    - Classification head
+    
+    EDA Insight: Small images (64×64) → use small patch size (8×8)
+    
+    Args:
+        input_shape: Input image shape
+        num_classes: Number of output classes
+        patch_size: Size of image patches
+        embed_dim: Embedding dimension
+        num_heads: Number of attention heads
+        num_blocks: Number of transformer blocks
+        mlp_dim: MLP hidden dimension
+        dropout: Dropout rate
+        
+    Returns:
+        Keras Model
+    """
+    # Input layer
+    inputs = layers.Input(shape=input_shape, name='input')
+    
+    # Patch embedding
+    num_patches = (input_shape[0] // patch_size) ** 2  # 64/8 = 8, so 8*8 = 64 patches
+    patches = PatchEmbedding(patch_size, embed_dim, name='patch_embedding')(inputs)
+    
+    # Positional embeddings
+    positions = tf.range(start=0, limit=num_patches, delta=1)
+    pos_embedding = layers.Embedding(
+        input_dim=num_patches,
+        output_dim=embed_dim,
+        name='position_embedding'
+    )(positions)
+    
+    # Add positional embeddings to patches
+    x = patches + pos_embedding
+    x = layers.Dropout(dropout, name='embed_dropout')(x)
+    
+    # Transformer blocks
+    for i in range(num_blocks):
+        x = TransformerBlock(
+            embed_dim=embed_dim,
+            num_heads=num_heads,
+            mlp_dim=mlp_dim,
+            dropout=dropout,
+            name=f'transformer_block_{i}'
+        )(x)
+    
+    # Classification head
+    x = layers.LayerNormalization(epsilon=1e-6, name='head_layernorm')(x)
+    x = layers.GlobalAveragePooling1D(name='global_avg_pool')(x)  # Average over patches
+    x = layers.Dropout(dropout, name='head_dropout1')(x)
+    x = layers.Dense(mlp_dim, activation='gelu', name='head_dense')(x)
+    x = layers.Dropout(dropout, name='head_dropout2')(x)
+    outputs = layers.Dense(num_classes, activation='softmax', name='predictions')(x)
+    
+    # Create model
+    model = Model(inputs=inputs, outputs=outputs, name='VisionTransformer')
+    
+    return model
+
+
+# ============================================================================
+# MODEL FACTORY
+# ============================================================================
+
+def get_model(
+    model_name: str,
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+    **kwargs
+) -> Model:
+    """
+    Factory function to get a model by name.
+
+    Args:
+        model_name: Name of the model ('basic_cnn', 'resnet18', 'resnet50', 'vit')
+        input_shape: Input image shape
+        num_classes: Number of output classes
+        **kwargs: Additional arguments for specific models
+
+    Returns:
+        Keras Model
+
+    Raises:
+        ValueError: If model_name is not recognized
+    """
+    model_name = model_name.lower()
+
+    # Filter out non-model parameters (name, description from config)
+    filtered_kwargs = {k: v for k, v in kwargs.items() if k not in ['name', 'description']}
+
+    if model_name == 'basic_cnn':
+        return build_basic_cnn(input_shape, num_classes, **filtered_kwargs)
+    elif model_name == 'resnet18':
+        return build_resnet18(input_shape, num_classes)
+    elif model_name == 'resnet50':
+        return build_resnet50(input_shape, num_classes)
+    elif model_name in ['vit', 'vision_transformer']:
+        return build_vision_transformer(input_shape, num_classes, **filtered_kwargs)
+    else:
+        raise ValueError(f"Unknown model: {model_name}. Choose from: 'basic_cnn', 'resnet18', 'resnet50', 'vit'")
+
+
+# ============================================================================
+# MODEL SUMMARY UTILITY
+# ============================================================================
+
+def print_model_summary(model_name: str = 'all'):
+    """
+    Print summary of one or all models.
+    
+    Args:
+        model_name: Name of model to summarize, or 'all' for all models
+    """
+    models_to_print = ['basic_cnn', 'resnet18', 'resnet50', 'vit'] if model_name == 'all' else [model_name]
+    
+    for name in models_to_print:
+        print(f"\n{'='*70}")
+        print(f"MODEL: {name.upper()}")
+        print(f"{'='*70}")
+        model = get_model(name)
+        model.summary()
+        print(f"\nTotal parameters: {model.count_params():,}")
+        print(f"{'='*70}\n")
+
+
+if __name__ == "__main__":
+    # Test model creation
+    print("Testing model architectures...\n")
+    
+    # Build all models
+    models = {
+        'Basic CNN': get_model('basic_cnn'),
+        'ResNet18': get_model('resnet18'),
+        'ResNet50': get_model('resnet50'),
+        'Vision Transformer': get_model('vit'),
+    }
+    
+    # Print summaries
+    for name, model in models.items():
+        print(f"\n{'='*70}")
+        print(f"{name}")
+        print(f"{'='*70}")
+        print(f"Parameters: {model.count_params():,}")
+        print(f"Input shape: {model.input_shape}")
+        print(f"Output shape: {model.output_shape}")
+    
+    print("\n✅ All models created successfully!")

@@ -42,10 +42,14 @@ services:
     stdin_open: true
     tty: true
 
-    # Command to start Jupyter
+    # Command to start Jupyter (compatible with VS Code)
     command: >
       bash -c "
-      jupyter notebook --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token='' --NotebookApp.password=''
+      jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
+      --ServerApp.token='' --ServerApp.password=''
+      --ServerApp.allow_origin='*'
+      --ServerApp.base_url='/'
+      --IdentityProvider.token=''
       "
 
   # Optional: TensorBoard service

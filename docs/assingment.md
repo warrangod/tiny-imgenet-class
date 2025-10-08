@@ -59,8 +59,3 @@ engineering, and preprocessing steps.
 justifications for your approach.
 3. Creativity: Innovative approaches and techniques used to solve the problem.
 
-Submission Guidelines
-Please pull your deliverables into a zip file and send it via email (BedrockCV_Yourname.zip)
-to bedrockds@ARVHoldings.onmicrosoft.com. We will then contact you for an interview
-appointment.
-If you have any additional questions, don’t hesitate to email us back.

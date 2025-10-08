@@ -24,6 +24,7 @@ class TinyImageNetTFDataset:
         batch_size: int = 32,
         img_size: Tuple[int, int] = (64, 64),
         cache: bool = True,
+        augmentation_config: Optional[Dict] = None,
     ):
         """
         Initialize TensorFlow dataset creator.
@@ -33,6 +34,7 @@ class TinyImageNetTFDataset:
             batch_size: Batch size for training
             img_size: Target image size (height, width)
             cache: Whether to cache the dataset in memory
+            augmentation_config: Dictionary of augmentation parameters
         """
         self.data_dir = Path(data_dir)
         self.batch_size = batch_size
@@ -43,6 +45,18 @@ class TinyImageNetTFDataset:
         self.processed_dir.mkdir(parents=True, exist_ok=True)
 
         self.num_classes = 200  # Tiny ImageNet has 200 classes
+
+        # Augmentation configuration (based on EDA insights: limited data requires augmentation)
+        # Strategy: Augment training data from 500 samples/class to 10,000 samples/class
+        self.aug_config = augmentation_config or {
+            'horizontal_flip': True,
+            'vertical_flip': True,
+            'rotation_degrees': 20,
+            'brightness_delta': 0.1,
+            'contrast_range': (0.9, 1.1),
+            'saturation_range': (0.9, 1.1),
+            'augmentation_multiplier': 20,  # 500 * 20 = 10,000 samples per class
+        }
 
     def load_hf_dataset(self) -> Dict:
         """
@@ -72,26 +86,31 @@ class TinyImageNetTFDataset:
         image = tf.image.resize(image, self.img_size)
 
         if augment:
-            # Random horizontal flip
-            image = tf.image.random_flip_left_right(image)
+            # Random horizontal flip (natural for most objects)
+            if self.aug_config['horizontal_flip']:
+                image = tf.image.random_flip_left_right(image)
 
-            # Random vertical flip
-            image = tf.image.random_flip_up_down(image)
+            # Random vertical flip (increases augmentation diversity)
+            if self.aug_config['vertical_flip']:
+                image = tf.image.random_flip_up_down(image)
 
-            # Random rotation (up to 20 degrees)
-            # Convert degrees to radians
-            max_rotation = 20 * (3.14159 / 180.0)
-            random_angle = tf.random.uniform([], -max_rotation, max_rotation)
-            image = self._rotate_image(image, random_angle)
+            # Random rotation (helps with rotation invariance)
+            if self.aug_config['rotation_degrees'] > 0:
+                max_rotation = self.aug_config['rotation_degrees'] * (3.14159 / 180.0)
+                random_angle = tf.random.uniform([], -max_rotation, max_rotation)
+                image = self._rotate_image(image, random_angle)
 
-            # Random brightness adjustment
-            image = tf.image.random_brightness(image, max_delta=0.1)
+            # Random brightness adjustment (handles lighting variations)
+            if self.aug_config['brightness_delta'] > 0:
+                image = tf.image.random_brightness(image, max_delta=self.aug_config['brightness_delta'])
 
-            # Random contrast adjustment
-            image = tf.image.random_contrast(image, lower=0.9, upper=1.1)
+            # Random contrast adjustment (handles exposure variations)
+            contrast_range = self.aug_config['contrast_range']
+            image = tf.image.random_contrast(image, lower=contrast_range[0], upper=contrast_range[1])
 
-            # Random saturation adjustment
-            image = tf.image.random_saturation(image, lower=0.9, upper=1.1)
+            # Random saturation adjustment (handles color variations)
+            saturation_range = self.aug_config['saturation_range']
+            image = tf.image.random_saturation(image, lower=saturation_range[0], upper=saturation_range[1])
 
             # Clip values to [0, 255]
             image = tf.clip_by_value(image, 0, 255)
@@ -100,6 +119,8 @@ class TinyImageNetTFDataset:
         image = tf.cast(image, tf.float32) / 255.0
 
         # Standardize using ImageNet statistics
+        # EDA insight: Using ImageNet stats as our pixel distribution is similar
+        # Mean RGB from EDA: [123.3, 115.7, 104.4] normalized ≈ [0.48, 0.45, 0.41]
         mean = tf.constant([0.485, 0.456, 0.406])
         std = tf.constant([0.229, 0.224, 0.225])
         image = (image - mean) / std
@@ -204,15 +225,23 @@ class TinyImageNetTFDataset:
             ),
         )
 
-        # Cache the dataset
+        # Cache the dataset before augmentation for efficiency
         if self.cache:
             dataset = dataset.cache()
 
-        # Shuffle
-        if shuffle:
-            dataset = dataset.shuffle(buffer_size=10000, reshuffle_each_iteration=True)
+        # For training with augmentation multiplier: repeat dataset to generate more samples
+        # EDA insight: 500 samples/class is limited, so we augment to 10,000 samples/class
+        if augment and self.aug_config.get('augmentation_multiplier', 1) > 1:
+            multiplier = self.aug_config['augmentation_multiplier']
+            dataset = dataset.repeat(multiplier)
 
-        # Preprocess images
+        # Shuffle - important to shuffle AFTER repeat for diversity
+        if shuffle:
+            buffer_size = 10000 if not augment else 50000  # Larger buffer for augmented data
+            dataset = dataset.shuffle(buffer_size=buffer_size, reshuffle_each_iteration=True)
+
+        # Preprocess images (with augmentation if enabled)
+        # Each repeat will get different augmentation due to random operations
         dataset = dataset.map(
             lambda img, label: (self.preprocess_image(img, augment), label),
             num_parallel_calls=tf.data.AUTOTUNE,
@@ -221,7 +250,7 @@ class TinyImageNetTFDataset:
         # Batch
         dataset = dataset.batch(self.batch_size)
 
-        # Repeat
+        # Repeat indefinitely if requested (for training loops)
         if repeat:
             dataset = dataset.repeat()
 
@@ -261,18 +290,25 @@ class TinyImageNetTFDataset:
         )
 
         # Calculate dataset sizes
-        train_size = len(hf_dataset['train'])
+        train_size_original = len(hf_dataset['train'])
         val_size = len(hf_dataset['valid'])
 
+        # Calculate augmented training size
+        augmentation_multiplier = self.aug_config.get('augmentation_multiplier', 1)
+        train_size_augmented = train_size_original * augmentation_multiplier
+
         print(f"\nDataset creation completed!")
-        print(f"Training samples: {train_size}")
-        print(f"Validation samples: {val_size}")
+        print(f"Original training samples: {train_size_original:,}")
+        print(f"Augmentation multiplier: {augmentation_multiplier}x")
+        print(f"Augmented training samples: {train_size_augmented:,}")
+        print(f"  → Samples per class: {train_size_augmented // self.num_classes} (from 500)")
+        print(f"Validation samples: {val_size:,}")
         print(f"Batch size: {self.batch_size}")
-        print(f"Training steps per epoch: {train_size // self.batch_size}")
+        print(f"Training steps per epoch: {train_size_augmented // self.batch_size:,}")
         print(f"Validation steps: {val_size // self.batch_size}")
 
         # Save dataset info
-        self._save_dataset_info(train_size, val_size)
+        self._save_dataset_info(train_size_augmented, val_size)
 
         return train_dataset, val_dataset
 
@@ -286,27 +322,57 @@ class TinyImageNetTFDataset:
         """
         info_file = self.processed_dir / "tf_dataset_info.txt"
 
+        augmentation_multiplier = self.aug_config.get('augmentation_multiplier', 1)
+
         with open(info_file, 'w') as f:
             f.write("TensorFlow Dataset Configuration\n")
             f.write("="*60 + "\n\n")
+            f.write("EDA-Driven Preprocessing Strategy\n")
+            f.write("-"*60 + "\n")
+            f.write("Based on EDA findings:\n")
+            f.write("  - Limited data: 500 samples/class → augment to 10,000/class\n")
+            f.write("  - Balanced dataset → no class weighting needed\n")
+            f.write("  - Small images (64×64) → preserve spatial information\n\n")
+
+            f.write("Dataset Configuration\n")
+            f.write("-"*60 + "\n")
             f.write(f"Batch size: {self.batch_size}\n")
             f.write(f"Image size: {self.img_size}\n")
             f.write(f"Number of classes: {self.num_classes}\n\n")
-            f.write(f"Training samples: {train_size}\n")
-            f.write(f"Validation samples: {val_size}\n")
-            f.write(f"Training steps per epoch: {train_size // self.batch_size}\n")
+
+            f.write(f"Training samples (original): 100,000\n")
+            f.write(f"Augmentation multiplier: {augmentation_multiplier}x\n")
+            f.write(f"Training samples (augmented): {train_size:,}\n")
+            f.write(f"  → Samples per class: {train_size // self.num_classes:,}\n")
+            f.write(f"Validation samples: {val_size:,}\n")
+            f.write(f"Training steps per epoch: {train_size // self.batch_size:,}\n")
             f.write(f"Validation steps: {val_size // self.batch_size}\n\n")
-            f.write("Preprocessing:\n")
-            f.write("  - Resize to 64x64\n")
+
+            f.write("Preprocessing (Train & Validation):\n")
+            f.write("-"*60 + "\n")
+            f.write("  - Ensure 64×64 size (already this size per EDA)\n")
+            f.write("  - Convert grayscale to RGB (1.4% of images per EDA)\n")
             f.write("  - Normalize to [0, 1]\n")
-            f.write("  - Standardize with ImageNet mean/std\n\n")
-            f.write("Augmentation (training only):\n")
-            f.write("  - Random horizontal flip\n")
-            f.write("  - Random vertical flip\n")
-            f.write("  - Random rotation (±20 degrees)\n")
-            f.write("  - Random brightness (±10%)\n")
-            f.write("  - Random contrast (0.9-1.1)\n")
-            f.write("  - Random saturation (0.9-1.1)\n")
+            f.write("  - Standardize with ImageNet mean/std:\n")
+            f.write("      Mean: [0.485, 0.456, 0.406]\n")
+            f.write("      Std:  [0.229, 0.224, 0.225]\n\n")
+
+            f.write("Augmentation (Training Only):\n")
+            f.write("-"*60 + "\n")
+            f.write(f"  - Dataset repetition: {augmentation_multiplier}x (same image, different augmentation)\n")
+            f.write(f"  - Random horizontal flip (probability: 0.5)\n")
+            f.write(f"  - Random vertical flip (probability: 0.5)\n")
+            f.write(f"  - Random rotation: ±{self.aug_config['rotation_degrees']}°\n")
+            f.write(f"  - Random brightness: ±{self.aug_config['brightness_delta']*100:.0f}%\n")
+            f.write(f"  - Random contrast: {self.aug_config['contrast_range']}\n")
+            f.write(f"  - Random saturation: {self.aug_config['saturation_range']}\n\n")
+
+            f.write("Rationale:\n")
+            f.write("-"*60 + "\n")
+            f.write("  - Strong augmentation needed due to limited data\n")
+            f.write("  - Each image seen 20x with different transformations\n")
+            f.write("  - Augmentations chosen to match natural variations\n")
+            f.write("  - No random crop needed (images already 64×64)\n")
 
         print(f"Dataset info saved to: {info_file}")
 
