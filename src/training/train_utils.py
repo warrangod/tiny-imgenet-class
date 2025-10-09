@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import tensorflow as tf
 from tensorflow import keras
 from tensorflow.keras import callbacks, losses, metrics, optimizers

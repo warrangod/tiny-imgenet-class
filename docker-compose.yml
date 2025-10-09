@@ -24,6 +24,7 @@ services:
       - ./logs:/app/logs
       - ./checkpoints:/app/checkpoints
       - ./configs:/app/configs
+      - ./results:/app/results  # NEW: Mount results directory
 
     # Port mappings
     ports:

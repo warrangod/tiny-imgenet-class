@@ -100,13 +100,26 @@ def train_experiment(config: Dict) -> Dict:
     
     # Build model
     print(f"\nBuilding model: {config['model']['name']}...")
+    
+    # Extract model-specific parameters from config
+    model_kwargs = {}
+    if 'use_resnet_d' in config['model']:
+        model_kwargs['use_resnet_d'] = config['model']['use_resnet_d']
+    if 'zero_init_residual' in config['model']:
+        model_kwargs['zero_init_residual'] = config['model']['zero_init_residual']
+    if 'dropout_rate' in config['model']:
+        model_kwargs['dropout_rate'] = config['model']['dropout_rate']
+    
     model = get_model(
         model_name=config['model']['name'],
         input_shape=tuple(config['model']['input_shape']),
         num_classes=config['model']['num_classes'],
+        **model_kwargs
     )
     
     print(f"Model parameters: {model.count_params():,}")
+    if model_kwargs:
+        print(f"Model optimizations: {model_kwargs}")
     
     # Create optimizer
     print(f"\nSetting up optimizer: {config['training']['optimizer']}...")

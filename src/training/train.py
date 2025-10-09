@@ -1,25 +1,31 @@
 """
-Main Training Script for Tiny ImageNet Classification
+Improved Training Script for Tiny ImageNet Classification
 
-This script trains four models (Basic CNN, ResNet18, ResNet50, Vision Transformer) on Tiny ImageNet:
-1. Load augmented training dataset (2M samples)
-2. Split into train (80%) and test (20%) for model comparison
-3. Train each model with proper logging and checkpointing
-4. Save best weights and training history
-5. Generate comparison report
+This script provides a clean, readable interface for training models on Tiny ImageNet.
+Based on run_experiments.py but with improved result management and evaluation.
+
+Features:
+- Support for all 200 classes
+- Configurable augmentation multiplier
+- Automatic result export (history, plots, models)
+- Clean output structure in /results/ directory
+- Compatible with evaluation module
+
+Usage:
+    python src/training/train.py --config configs/experiments/exp_full_resnet18_200classes.yaml
 
 Assignment requirements addressed:
 - Train from scratch (no pretrained weights)
-- Basic logging and checkpointing
+- Comprehensive logging and checkpointing
+- Export training history and plots
 - Document overfitting/underfitting mitigation
-- Explain evaluation criteria
-
-All decisions based on EDA insights from notebooks/02_eda.ipynb
 """
 
 import argparse
+import json
 import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -28,16 +34,20 @@ import yaml
 # Add project root to path
 sys.path.append(str(Path(__file__).parent.parent.parent))
 
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend
+import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import tensorflow as tf
 from tensorflow import keras
 
 from src.data.tfrecord_creator import TinyImageNetTFDataset
 from src.models.model_architectures import get_model
-from src.training.train_utils import (compile_model, create_callbacks,
-                                      create_train_test_split,
-                                      get_training_config,
-                                      save_training_summary)
+from src.training.train_utils import (
+    create_callbacks,
+    get_optimizer,
+)
 
 print(f"TensorFlow: {tf.__version__}")
 print(f"NumPy: {np.__version__}")
@@ -48,10 +58,23 @@ print(f"Python: {sys.version}")
 # CONFIGURATION
 # ============================================================================
 
-def load_config(config_path: str = './configs/training_config.yaml'):
+def load_config(config_path: str):
     """Load training configuration from YAML file."""
+    print(f"\n{'='*80}")
+    print(f"Loading configuration from: {config_path}")
+    print(f"{'='*80}\n")
+    
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
+    
+    # Print config summary
+    print(f"Experiment: {config.get('experiment_name', 'N/A')}")
+    print(f"Description: {config.get('description', 'N/A')}")
+    print(f"Model: {config['model']['name']}")
+    print(f"Classes: {config['model']['num_classes']}")
+    print(f"Epochs: {config['training']['epochs']}")
+    print(f"Batch size: {config['training']['batch_size']}")
+    
     return config
 
 
@@ -61,77 +84,101 @@ def load_config(config_path: str = './configs/training_config.yaml'):
 
 def prepare_datasets(config: dict):
     """
-    Prepare training, test, and validation datasets.
-    
-    Data split strategy:
-    - Augmented training data (2M samples) → split 80:20
-      - Train: 1.6M samples (for training)
-      - Test: 400K samples (for model comparison)
-    - Validation data (10K samples) → kept separate for final evaluation
+    Prepare training and validation datasets.
     
     Args:
         config: Configuration dictionary
         
     Returns:
-        Tuple of (train_ds, test_ds, val_ds, data_info)
+        Tuple of (train_ds, val_ds, dataset_info)
     """
-    print("\n" + "="*70)
+    print("\n" + "="*80)
     print("PREPARING DATASETS")
-    print("="*70 + "\n")
+    print("="*80 + "\n")
     
-    # Create TF dataset with augmentation
+    # Extract data configuration
     data_config = config['data']
-    tf_creator = TinyImageNetTFDataset(
+    
+    # Create TinyImageNet dataset
+    print("Creating data pipeline...")
+    dataset_creator = TinyImageNetTFDataset(
         data_dir=data_config['data_dir'],
         batch_size=data_config['batch_size'],
-        cache=data_config['cache'],
+        img_size=tuple(data_config['image_size']),
+        cache=data_config.get('cache', True),
+        augmentation_config=data_config.get('augmentation', {}),
+        num_classes=data_config.get('num_classes', None),
+        selected_classes=data_config.get('selected_classes', None),
     )
     
-    # Create augmented training and validation datasets
-    print("Loading augmented dataset...")
-    train_aug_ds, val_ds = tf_creator.create_datasets()
+    # Create datasets
+    print("Loading dataset from HuggingFace...")
+    train_dataset, val_dataset = dataset_creator.create_datasets()
     
-    # Calculate sizes
-    augmentation_multiplier = tf_creator.aug_config['augmentation_multiplier']
-    original_size = 100_000
-    augmented_size = original_size * augmentation_multiplier
+    # Get dataset sizes
+    hf_dataset = dataset_creator.load_hf_dataset()
     
-    train_size = int(augmented_size * data_config['train_split'])
-    test_size = int(augmented_size * data_config['test_split'])
-    
-    print(f"\nSplitting augmented dataset ({augmented_size:,} samples):")
-    print(f"  Train: {train_size:,} samples ({data_config['train_split']*100:.0f}%)")
-    print(f"  Test:  {test_size:,} samples ({data_config['test_split']*100:.0f}%)")
-    print(f"  Validation: 10,000 samples (kept separate)")
-    
-    # Split augmented data into train and test
-    print("\nSplitting datasets...")
-    train_ds, test_ds = create_train_test_split(
-        train_aug_ds,
-        train_size=train_size,
-        test_size=test_size,
-        batch_size=data_config['batch_size'],
-        shuffle_buffer=data_config['shuffle_buffer'],
-        seed=data_config['seed'],
-    )
-    
-    # Data info
-    data_info = {
+    # Calculate actual dataset size (accounting for class filtering AND augmentation multiplier)
+    if dataset_creator.selected_classes is not None:
+        train_info = dataset_creator.filter_dataset_by_classes(
+            hf_dataset['train'],
+            dataset_creator.selected_classes
+        )
+        val_info = dataset_creator.filter_dataset_by_classes(
+            hf_dataset['valid'],
+            dataset_creator.selected_classes
+        )
+        train_size_original = train_info['total_samples']
+        val_size = val_info['total_samples']
+    else:
+        train_size_original = len(hf_dataset['train'])
+        val_size = len(hf_dataset['valid'])
+
+    # Apply augmentation multiplier to training size
+    augmentation_config = data_config.get('augmentation', {})
+    augmentation_multiplier = augmentation_config.get('augmentation_multiplier', 1)
+    train_size = train_size_original * augmentation_multiplier
+
+    # Dataset information
+    dataset_info = {
+        'num_classes': dataset_creator.num_classes,
         'train_size': train_size,
-        'test_size': test_size,
-        'val_size': 10_000,
-        'batch_size': data_config['batch_size'],
-        'num_classes': 200,
-        'image_shape': (64, 64, 3),
+        'train_size_original': train_size_original,
         'augmentation_multiplier': augmentation_multiplier,
+        'val_size': val_size,
+        'batch_size': data_config['batch_size'],
+        'image_size': data_config['image_size'],
+        'steps_per_epoch': train_size // data_config['batch_size'],
+        'validation_steps': val_size // data_config['batch_size'],
+        'augmentation': augmentation_config,
     }
     
-    print("\n✅ Datasets prepared successfully!")
-    print(f"   Train steps/epoch: {train_size // data_config['batch_size']:,}")
-    print(f"   Test steps: {test_size // data_config['batch_size']:,}")
-    print(f"   Val steps: {10_000 // data_config['batch_size']}")
+    # Print summary
+    print(f"\n✅ Datasets prepared successfully!")
+    print(f"   Number of classes: {dataset_info['num_classes']}")
+
+    # Show augmentation multiplier effect
+    if dataset_info['augmentation_multiplier'] > 1:
+        print(f"   Original training samples: {dataset_info['train_size_original']:,}")
+        print(f"   Augmentation multiplier: {dataset_info['augmentation_multiplier']}×")
+        print(f"   Augmented training samples: {dataset_info['train_size']:,}")
+        print(f"     → {dataset_info['train_size'] // dataset_info['num_classes']} samples per class (from {dataset_info['train_size_original'] // dataset_info['num_classes']})")
+    else:
+        print(f"   Training samples: {dataset_info['train_size']:,}")
+
+    print(f"   Validation samples: {dataset_info['val_size']:,}")
+    print(f"   Batch size: {dataset_info['batch_size']}")
+    print(f"   Steps per epoch: {dataset_info['steps_per_epoch']:,}")
+    print(f"   Validation steps: {dataset_info['validation_steps']:,}")
+
+    # Print augmentation info
+    if dataset_info['augmentation']:
+        print(f"\n   Augmentation:")
+        for key, value in dataset_info['augmentation'].items():
+            if key != 'augmentation_multiplier':  # Already shown above
+                print(f"     - {key}: {value}")
     
-    return train_ds, test_ds, val_ds, data_info
+    return train_dataset, val_dataset, dataset_info
 
 
 # ============================================================================
@@ -139,182 +186,394 @@ def prepare_datasets(config: dict):
 # ============================================================================
 
 def train_model(
-    model_name: str,
-    train_ds: tf.data.Dataset,
-    test_ds: tf.data.Dataset,
     config: dict,
-    data_info: dict,
+    train_dataset: tf.data.Dataset,
+    val_dataset: tf.data.Dataset,
+    dataset_info: dict,
+    result_dir: Path,
 ):
     """
-    Train a single model.
+    Train a model based on configuration.
     
     Args:
-        model_name: Name of model to train
-        train_ds: Training dataset
-        test_ds: Test dataset (for validation during training)
         config: Configuration dictionary
-        data_info: Dataset information
+        train_dataset: Training dataset
+        val_dataset: Validation dataset
+        dataset_info: Dataset information
+        result_dir: Directory to save results
         
     Returns:
-        Tuple of (model, history, test_metrics)
+        Tuple of (model, history, metrics)
     """
-    print("\n" + "="*70)
-    print(f"TRAINING: {model_name.upper()}")
-    print("="*70 + "\n")
+    model_name = config['model']['name']
     
-    # Get model-specific config
-    model_config = config['models'].get(model_name, {})
-    train_config = get_training_config(model_name)
+    print("\n" + "="*80)
+    print(f"TRAINING: {model_name.upper()}")
+    print("="*80 + "\n")
     
     # Build model
     print(f"Building {model_name} model...")
+    
+    # Extract model-specific parameters from config (for architecture optimizations)
+    model_kwargs = {}
+    if 'use_resnet_d' in config['model']:
+        model_kwargs['use_resnet_d'] = config['model']['use_resnet_d']
+    if 'zero_init_residual' in config['model']:
+        model_kwargs['zero_init_residual'] = config['model']['zero_init_residual']
+    if 'dropout_rate' in config['model']:
+        model_kwargs['dropout_rate'] = config['model']['dropout_rate']
+    
     model = get_model(
-        model_name,
-        input_shape=data_info['image_shape'],
-        num_classes=data_info['num_classes'],
-        **model_config
+        model_name=config['model']['name'],
+        input_shape=tuple(config['model']['input_shape']),
+        num_classes=config['model']['num_classes'],
+        **model_kwargs
     )
     
     print(f"\nModel Summary:")
+    print(f"  Name: {model.name}")
     print(f"  Parameters: {model.count_params():,}")
+    print(f"  Trainable params: {sum([tf.keras.backend.count_params(w) for w in model.trainable_weights]):,}")
     print(f"  Input shape: {model.input_shape}")
     print(f"  Output shape: {model.output_shape}")
     
-    # Compile model
-    print(f"\nCompiling model...")
-    model = compile_model(
-        model,
-        optimizer=train_config['optimizer'],
+    # Print architecture optimizations if any
+    if model_kwargs:
+        print(f"  Architecture optimizations:")
+        for key, value in model_kwargs.items():
+            print(f"    - {key}: {value}")
+    
+    # Get training config
+    train_config = config['training']
+    
+    # Create optimizer
+    print(f"\nSetting up optimizer: {train_config['optimizer']}...")
+    optimizer = get_optimizer(
+        optimizer_name=train_config['optimizer'],
         learning_rate=train_config['initial_lr'],
-        loss=config['loss'],
+        momentum=train_config.get('momentum', 0.9),
+        weight_decay=train_config.get('weight_decay', 0.0),
+    )
+    
+    # Compile model
+    print("Compiling model...")
+    model.compile(
+        optimizer=optimizer,
+        loss='sparse_categorical_crossentropy',
+        metrics=[
+            'accuracy',
+            tf.keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy'),
+        ],
     )
     
     print(f"  Optimizer: {train_config['optimizer']}")
-    print(f"  Learning rate: {train_config['initial_lr']}")
-    print(f"  Loss: {config['loss']}")
+    print(f"  Initial LR: {train_config['initial_lr']}")
+    print(f"  Weight decay: {train_config.get('weight_decay', 0.0)}")
+    print(f"  Loss: sparse_categorical_crossentropy")
     print(f"  Metrics: accuracy, top-5 accuracy")
     
     # Create callbacks
     print(f"\nSetting up callbacks...")
-    callbacks_list = create_callbacks(
-        model_name=model_name,
-        checkpoint_dir=config['paths']['checkpoint_dir'],
-        log_dir=config['paths']['log_dir'],
-        monitor_metric='val_accuracy',
-        early_stopping_patience=train_config['early_stopping_patience'],
-        reduce_lr_patience=train_config['reduce_lr_patience'],
-        reduce_lr_factor=train_config['reduce_lr_factor'],
-    )
+    lr_schedule = train_config.get('lr_schedule', {})
+    
+    # Determine if using ReduceLROnPlateau or step decay
+    if lr_schedule.get('type') == 'reduce_on_plateau':
+        # Use ReduceLROnPlateau
+        callbacks_list = create_callbacks(
+            model_name=model_name,
+            checkpoint_dir=str(result_dir / 'checkpoints'),
+            log_dir=str(result_dir / 'logs'),
+            monitor_metric='val_accuracy',
+            early_stopping_patience=train_config.get('early_stopping_patience', 30),
+            reduce_lr_patience=lr_schedule.get('patience', 10),
+            reduce_lr_factor=lr_schedule.get('factor', 0.1),
+            save_best_only=True,
+            lr_schedule_type='none',  # Use ReduceLROnPlateau instead
+        )
+    else:
+        # Use step decay
+        callbacks_list = create_callbacks(
+            model_name=model_name,
+            checkpoint_dir=str(result_dir / 'checkpoints'),
+            log_dir=str(result_dir / 'logs'),
+            monitor_metric='val_accuracy',
+            early_stopping_patience=train_config.get('early_stopping_patience', 30),
+            save_best_only=True,
+            lr_schedule_type=lr_schedule.get('type', 'step'),
+            initial_lr=train_config['initial_lr'],
+            lr_decay_epochs=lr_schedule.get('decay_epochs', [100, 150]),
+            lr_decay_factor=lr_schedule.get('decay_factor', 0.1),
+        )
     
     print(f"  Created {len(callbacks_list)} callbacks:")
     for cb in callbacks_list:
         print(f"    - {cb.__class__.__name__}")
     
-    # Calculate steps
-    steps_per_epoch = data_info['train_size'] // train_config['batch_size']
-    validation_steps = data_info['test_size'] // train_config['batch_size']
-    
     # Train model
     print(f"\nStarting training...")
     print(f"  Epochs: {train_config['epochs']}")
     print(f"  Batch size: {train_config['batch_size']}")
-    print(f"  Steps per epoch: {steps_per_epoch:,}")
-    print(f"  Validation steps: {validation_steps:,}")
-    print(f"\nPress Ctrl+C to stop training early (best weights will be restored)\n")
+    print(f"  Steps per epoch: {dataset_info['steps_per_epoch']:,}")
+    print(f"  Validation steps: {dataset_info['validation_steps']:,}")
+    print(f"\n{'='*80}\n")
+    
+    start_time = time.time()
     
     history = model.fit(
-        train_ds,
+        train_dataset,
         epochs=train_config['epochs'],
-        validation_data=test_ds,
+        steps_per_epoch=dataset_info['steps_per_epoch'],
+        validation_data=val_dataset,
+        validation_steps=dataset_info['validation_steps'],
         callbacks=callbacks_list,
         verbose=1,
     )
     
-    # Evaluate on test set
-    print(f"\nEvaluating on test set...")
-    test_results = model.evaluate(test_ds, verbose=0)
-    test_metrics = {
-        'test_loss': test_results[0],
-        'test_accuracy': test_results[1],
-        'test_top5_accuracy': test_results[2],
-    }
+    training_time = time.time() - start_time
     
-    print(f"\nTest Results:")
-    print(f"  Loss: {test_metrics['test_loss']:.4f}")
-    print(f"  Accuracy: {test_metrics['test_accuracy']:.4f}")
-    print(f"  Top-5 Accuracy: {test_metrics['test_top5_accuracy']:.4f}")
+    print(f"\n{'='*80}")
+    print(f"Training completed in {training_time/3600:.2f} hours ({training_time/60:.1f} minutes)")
+    print(f"{'='*80}\n")
     
-    # Save training summary
-    save_training_summary(
-        model_name=model_name,
-        history=history,
-        test_metrics=test_metrics,
-        save_path=config['paths']['log_dir'],
+    # Final evaluation on validation set
+    print("Evaluating model on validation set...")
+    val_metrics = model.evaluate(
+        val_dataset,
+        steps=dataset_info['validation_steps'],
+        verbose=1
     )
     
-    print(f"\n✅ Training complete for {model_name}!")
+    # Compile metrics
+    metrics = {
+        'val_loss': float(val_metrics[0]),
+        'val_accuracy': float(val_metrics[1]),
+        'val_top5_accuracy': float(val_metrics[2]),
+        'training_time_hours': training_time / 3600,
+        'training_time_minutes': training_time / 60,
+        'epochs_trained': len(history.history['loss']),
+        'best_val_accuracy': float(max(history.history['val_accuracy'])),
+        'final_train_accuracy': float(history.history['accuracy'][-1]),
+        'parameters': int(model.count_params()),
+    }
     
-    return model, history, test_metrics
+    print(f"\n✅ Training complete!")
+    print(f"   Best val accuracy: {metrics['best_val_accuracy']*100:.2f}%")
+    print(f"   Final val accuracy: {metrics['val_accuracy']*100:.2f}%")
+    print(f"   Epochs trained: {metrics['epochs_trained']}")
+    
+    return model, history, metrics
 
 
 # ============================================================================
-# COMPARISON REPORT
+# RESULT EXPORT
 # ============================================================================
 
-def generate_comparison_report(results: dict, save_path: str = './logs'):
+def plot_training_history(history: keras.callbacks.History, save_path: Path):
     """
-    Generate comparison report for all models.
+    Plot training history (loss and accuracy curves).
     
     Args:
-        results: Dictionary of {model_name: (model, history, test_metrics)}
-        save_path: Path to save report
+        history: Training history object
+        save_path: Path to save plots
     """
-    print("\n" + "="*70)
-    print("MODEL COMPARISON REPORT")
-    print("="*70 + "\n")
+    print("\nGenerating training plots...")
     
-    # Create comparison table
-    comparison_data = []
-    for model_name, (model, history, test_metrics) in results.items():
-        comparison_data.append({
-            'Model': model_name,
-            'Parameters': f"{model.count_params():,}",
-            'Test Accuracy': f"{test_metrics['test_accuracy']:.4f}",
-            'Test Top-5 Acc': f"{test_metrics['test_top5_accuracy']:.4f}",
-            'Test Loss': f"{test_metrics['test_loss']:.4f}",
-            'Epochs Trained': len(history.history['loss']),
-        })
+    # Create figure with 2 subplots
+    fig, axes = plt.subplots(1, 2, figsize=(15, 5))
     
-    # Print table
-    print(f"{'Model':<20} {'Parameters':<15} {'Test Acc':<12} {'Top-5 Acc':<12} {'Loss':<10} {'Epochs':<8}")
-    print("-" * 95)
-    for data in comparison_data:
-        print(f"{data['Model']:<20} {data['Parameters']:<15} {data['Test Accuracy']:<12} "
-              f"{data['Test Top-5 Acc']:<12} {data['Test Loss']:<10} {data['Epochs Trained']:<8}")
+    # Plot 1: Accuracy
+    axes[0].plot(history.history['accuracy'], label='Train Accuracy', linewidth=2)
+    axes[0].plot(history.history['val_accuracy'], label='Val Accuracy', linewidth=2)
+    axes[0].set_title('Model Accuracy', fontsize=14, fontweight='bold')
+    axes[0].set_xlabel('Epoch', fontsize=12)
+    axes[0].set_ylabel('Accuracy', fontsize=12)
+    axes[0].legend(loc='lower right', fontsize=10)
+    axes[0].grid(True, alpha=0.3)
     
-    # Find best model
-    best_model = max(comparison_data, key=lambda x: float(x['Test Accuracy']))
-    print(f"\n🏆 Best Model: {best_model['Model']} (Accuracy: {best_model['Test Accuracy']})")
+    # Plot 2: Loss
+    axes[1].plot(history.history['loss'], label='Train Loss', linewidth=2)
+    axes[1].plot(history.history['val_loss'], label='Val Loss', linewidth=2)
+    axes[1].set_title('Model Loss', fontsize=14, fontweight='bold')
+    axes[1].set_xlabel('Epoch', fontsize=12)
+    axes[1].set_ylabel('Loss', fontsize=12)
+    axes[1].legend(loc='upper right', fontsize=10)
+    axes[1].grid(True, alpha=0.3)
     
-    # Save to file
-    save_path = Path(save_path)
-    save_path.mkdir(parents=True, exist_ok=True)
+    plt.tight_layout()
     
-    report_file = save_path / 'model_comparison.txt'
-    with open(report_file, 'w') as f:
-        f.write("MODEL COMPARISON REPORT\n")
-        f.write("="*70 + "\n\n")
-        f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+    # Save plot
+    plot_path = save_path / 'training_history.png'
+    plt.savefig(plot_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  ✓ Training plots saved to: {plot_path}")
+    
+    # Also plot top-5 accuracy if available
+    if 'top5_accuracy' in history.history:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        ax.plot(history.history['top5_accuracy'], label='Train Top-5', linewidth=2)
+        ax.plot(history.history['val_top5_accuracy'], label='Val Top-5', linewidth=2)
+        ax.set_title('Top-5 Accuracy', fontsize=14, fontweight='bold')
+        ax.set_xlabel('Epoch', fontsize=12)
+        ax.set_ylabel('Top-5 Accuracy', fontsize=12)
+        ax.legend(loc='lower right', fontsize=10)
+        ax.grid(True, alpha=0.3)
         
-        f.write(f"{'Model':<20} {'Parameters':<15} {'Test Acc':<12} {'Top-5 Acc':<12} {'Loss':<10} {'Epochs':<8}\n")
-        f.write("-" * 95 + "\n")
-        for data in comparison_data:
-            f.write(f"{data['Model']:<20} {data['Parameters']:<15} {data['Test Accuracy']:<12} "
-                   f"{data['Test Top-5 Acc']:<12} {data['Test Loss']:<10} {data['Epochs Trained']:<8}\n")
+        top5_plot_path = save_path / 'training_history_top5.png'
+        plt.savefig(top5_plot_path, dpi=150, bbox_inches='tight')
+        plt.close()
         
-        f.write(f"\nBest Model: {best_model['Model']} (Accuracy: {best_model['Test Accuracy']})\n")
+        print(f"  ✓ Top-5 accuracy plot saved to: {top5_plot_path}")
+
+
+def export_training_history(history: keras.callbacks.History, save_path: Path):
+    """
+    Export training history to CSV and JSON.
     
-    print(f"\n📄 Comparison report saved to: {report_file}")
+    Args:
+        history: Training history object
+        save_path: Path to save files
+    """
+    print("\nExporting training history...")
+    
+    # Convert history to DataFrame
+    df = pd.DataFrame(history.history)
+    df.index.name = 'epoch'
+    
+    # Save to CSV
+    csv_path = save_path / 'training_history.csv'
+    df.to_csv(csv_path, index=True)
+    print(f"  ✓ History CSV saved to: {csv_path}")
+    
+    # Save to JSON
+    json_path = save_path / 'training_history.json'
+    with open(json_path, 'w') as f:
+        json.dump(history.history, f, indent=2, default=float)
+    print(f"  ✓ History JSON saved to: {json_path}")
+
+
+def save_model_artifacts(model: keras.Model, save_path: Path):
+    """
+    Save final model in multiple formats.
+    
+    Args:
+        model: Trained model
+        save_path: Path to save model
+    """
+    print("\nSaving model artifacts...")
+    
+    # Save full model (H5 format)
+    h5_path = save_path / 'final_model.h5'
+    model.save(h5_path)
+    print(f"  ✓ Full model (H5) saved to: {h5_path}")
+    
+    # Save model weights only
+    weights_path = save_path / 'model_weights.h5'
+    model.save_weights(weights_path)
+    print(f"  ✓ Model weights saved to: {weights_path}")
+    
+    # Save model architecture (JSON)
+    arch_path = save_path / 'model_architecture.json'
+    with open(arch_path, 'w') as f:
+        f.write(model.to_json())
+    print(f"  ✓ Model architecture saved to: {arch_path}")
+
+
+def save_experiment_summary(config: dict, metrics: dict, dataset_info: dict, save_path: Path):
+    """
+    Save comprehensive experiment summary.
+    
+    Args:
+        config: Experiment configuration
+        metrics: Training metrics
+        dataset_info: Dataset information
+        save_path: Path to save summary
+    """
+    print("\nGenerating experiment summary...")
+    
+    summary = {
+        'experiment': {
+            'name': config.get('experiment_name', 'N/A'),
+            'description': config.get('description', 'N/A'),
+            'timestamp': datetime.now().isoformat(),
+        },
+        'model': {
+            'name': config['model']['name'],
+            'num_classes': config['model']['num_classes'],
+            'input_shape': config['model']['input_shape'],
+            'parameters': metrics['parameters'],
+        },
+        'dataset': dataset_info,
+        'training': {
+            'epochs': config['training']['epochs'],
+            'epochs_trained': metrics['epochs_trained'],
+            'batch_size': config['training']['batch_size'],
+            'optimizer': config['training']['optimizer'],
+            'initial_lr': config['training']['initial_lr'],
+            'weight_decay': config['training'].get('weight_decay', 0.0),
+            'lr_schedule': config['training'].get('lr_schedule', {}),
+            'training_time_hours': metrics['training_time_hours'],
+        },
+        'results': {
+            'best_val_accuracy': metrics['best_val_accuracy'],
+            'final_val_accuracy': metrics['val_accuracy'],
+            'final_val_top5_accuracy': metrics['val_top5_accuracy'],
+            'final_train_accuracy': metrics['final_train_accuracy'],
+            'val_loss': metrics['val_loss'],
+        },
+        'hardware': {
+            'tensorflow_version': tf.__version__,
+            'gpu_available': len(tf.config.list_physical_devices('GPU')) > 0,
+            'gpu_devices': [d.name for d in tf.config.list_physical_devices('GPU')],
+        }
+    }
+    
+    # Save summary
+    summary_path = save_path / 'experiment_summary.json'
+    with open(summary_path, 'w') as f:
+        json.dump(summary, f, indent=2, default=str)
+    print(f"  ✓ Experiment summary saved to: {summary_path}")
+    
+    # Also save readable text version
+    text_summary_path = save_path / 'experiment_summary.txt'
+    with open(text_summary_path, 'w') as f:
+        f.write("="*80 + "\n")
+        f.write("EXPERIMENT SUMMARY\n")
+        f.write("="*80 + "\n\n")
+        f.write(f"Experiment: {summary['experiment']['name']}\n")
+        f.write(f"Description: {summary['experiment']['description']}\n")
+        f.write(f"Date: {summary['experiment']['timestamp']}\n\n")
+        
+        f.write("MODEL\n")
+        f.write("-" * 80 + "\n")
+        f.write(f"  Name: {summary['model']['name']}\n")
+        f.write(f"  Classes: {summary['model']['num_classes']}\n")
+        f.write(f"  Parameters: {summary['model']['parameters']:,}\n\n")
+        
+        f.write("DATASET\n")
+        f.write("-" * 80 + "\n")
+        f.write(f"  Training samples: {summary['dataset']['train_size']:,}\n")
+        f.write(f"  Validation samples: {summary['dataset']['val_size']:,}\n")
+        f.write(f"  Batch size: {summary['dataset']['batch_size']}\n")
+        f.write(f"  Image size: {summary['dataset']['image_size']}\n\n")
+        
+        f.write("TRAINING\n")
+        f.write("-" * 80 + "\n")
+        f.write(f"  Epochs: {summary['training']['epochs_trained']}/{summary['training']['epochs']}\n")
+        f.write(f"  Optimizer: {summary['training']['optimizer']}\n")
+        f.write(f"  Initial LR: {summary['training']['initial_lr']}\n")
+        f.write(f"  Weight decay: {summary['training']['weight_decay']}\n")
+        f.write(f"  Training time: {summary['training']['training_time_hours']:.2f} hours\n\n")
+        
+        f.write("RESULTS\n")
+        f.write("-" * 80 + "\n")
+        f.write(f"  Best val accuracy: {summary['results']['best_val_accuracy']*100:.2f}%\n")
+        f.write(f"  Final val accuracy: {summary['results']['final_val_accuracy']*100:.2f}%\n")
+        f.write(f"  Final val top-5: {summary['results']['final_val_top5_accuracy']*100:.2f}%\n")
+        f.write(f"  Final train accuracy: {summary['results']['final_train_accuracy']*100:.2f}%\n")
+        f.write(f"  Validation loss: {summary['results']['val_loss']:.4f}\n")
+    
+    print(f"  ✓ Text summary saved to: {text_summary_path}")
 
 
 # ============================================================================
@@ -323,79 +582,146 @@ def generate_comparison_report(results: dict, save_path: str = './logs'):
 
 def main():
     """Main training function."""
-    parser = argparse.ArgumentParser(description='Train Tiny ImageNet models')
-    parser.add_argument('--config', type=str, default='./configs/training_config.yaml',
-                       help='Path to training config file')
-    parser.add_argument('--models', nargs='+', default=['basic_cnn', 'resnet18', 'resnet50', 'vit'],
-                       help='Models to train (default: all)')
-    parser.add_argument('--skip-trained', action='store_true',
-                       help='Skip models that already have saved weights')
+    parser = argparse.ArgumentParser(
+        description='Train Tiny ImageNet Classification Model',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Train ResNet-18 on full 200 classes
+  python src/training/train.py --config configs/experiments/exp_full_resnet18_200classes.yaml
+  
+  # Train with custom result directory
+  python src/training/train.py --config configs/experiments/exp_full_resnet18_200classes.yaml --result-dir ./my_results
+        """
+    )
+    parser.add_argument(
+        '--config',
+        type=str,
+        required=True,
+        help='Path to experiment configuration file (YAML)'
+    )
+    parser.add_argument(
+        '--result-dir',
+        type=str,
+        default='./results',
+        help='Directory to save results (default: ./results)'
+    )
+    parser.add_argument(
+        '--gpu',
+        type=str,
+        default='0',
+        help='GPU device ID to use (default: 0)'
+    )
     
     args = parser.parse_args()
     
-    # Load config
-    print("\nLoading configuration...")
+    # Load configuration
     config = load_config(args.config)
-    print(f"✅ Configuration loaded from {args.config}")
     
-    # Set GPU memory growth (prevent OOM errors)
+    # Create result directory structure
+    result_dir = Path(args.result_dir) / config['experiment_name'] / datetime.now().strftime("%Y%m%d-%H%M%S")
+    try:
+        result_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print(f"⚠️ Result directory already exists: {result_dir}")
+        exit(1)
+
+    print(f"\n✅ Results will be saved to: {result_dir}")
+    
+    # Save config to results
+    config_save_path = result_dir / 'config.yaml'
+    with open(config_save_path, 'w') as f:
+        yaml.dump(config, f, default_flow_style=False, sort_keys=False)
+    print(f"✅ Configuration saved to: {config_save_path}")
+    
+    # Set GPU
     gpus = tf.config.list_physical_devices('GPU')
     if gpus:
         try:
-            for gpu in gpus:
-                tf.config.experimental.set_memory_growth(gpu, True)
-            print(f"✅ GPU memory growth enabled for {len(gpus)} GPU(s)")
-        except RuntimeError as e:
-            print(f"⚠️ Could not set GPU memory growth: {e}")
+            # Set visible devices
+            gpu_idx = int(args.gpu)
+            if gpu_idx < len(gpus):
+                tf.config.set_visible_devices(gpus[gpu_idx], 'GPU')
+                tf.config.experimental.set_memory_growth(gpus[gpu_idx], True)
+                print(f"✅ Using GPU {gpu_idx}: {gpus[gpu_idx].name}")
+            else:
+                print(f"⚠️ GPU {gpu_idx} not found, using default GPU")
+                tf.config.experimental.set_memory_growth(gpus[0], True)
+        except Exception as e:
+            print(f"⚠️ Could not configure GPU: {e}")
+            print("   Using default GPU settings")
+    else:
+        print("⚠️ No GPU found, using CPU")
     
     # Prepare datasets
-    train_ds, test_ds, val_ds, data_info = prepare_datasets(config)
+    train_dataset, val_dataset, dataset_info = prepare_datasets(config)
     
-    # Train models
-    results = {}
-    for model_name in args.models:
-        if model_name not in config['models']:
-            print(f"\n⚠️ Warning: {model_name} not in config, skipping...")
-            continue
+    # Train model
+    try:
+        model, history, metrics = train_model(
+            config=config,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            dataset_info=dataset_info,
+            result_dir=result_dir,
+        )
         
-        # Check if already trained
-        checkpoint_path = Path(config['paths']['checkpoint_dir']) / model_name / 'best_model.h5'
-        if args.skip_trained and checkpoint_path.exists():
-            print(f"\n⏭️ Skipping {model_name} (checkpoint exists)")
-            continue
+        # Export results
+        print("\n" + "="*80)
+        print("EXPORTING RESULTS")
+        print("="*80)
         
-        try:
-            model, history, test_metrics = train_model(
-                model_name=model_name,
-                train_ds=train_ds,
-                test_ds=test_ds,
-                config=config,
-                data_info=data_info,
-            )
-            results[model_name] = (model, history, test_metrics)
-        except KeyboardInterrupt:
-            print(f"\n\n⚠️ Training interrupted by user for {model_name}")
-            break
-        except Exception as e:
-            print(f"\n\n❌ Error training {model_name}: {e}")
-            import traceback
-            traceback.print_exc()
-            continue
-    
-    # Generate comparison report
-    if results:
-        generate_comparison_report(results, save_path=config['paths']['log_dir'])
-    
-    print("\n" + "="*70)
-    print("🎉 ALL TRAINING COMPLETE!")
-    print("="*70)
-    print(f"\nCheckpoints saved to: {config['paths']['checkpoint_dir']}")
-    print(f"Logs saved to: {config['paths']['log_dir']}")
-    print(f"\nNext steps:")
-    print(f"  1. Review training logs in TensorBoard")
-    print(f"  2. Evaluate best model on validation set")
-    print(f"  3. Analyze per-class performance")
-    print(f"  4. Generate final evaluation report")
+        # Plot training history
+        plot_training_history(history, result_dir)
+        
+        # Export training history
+        export_training_history(history, result_dir)
+        
+        # Save model artifacts
+        save_model_artifacts(model, result_dir)
+        
+        # Save experiment summary
+        save_experiment_summary(config, metrics, dataset_info, result_dir)
+        
+        # Final summary
+        print("\n" + "="*80)
+        print("🎉 TRAINING COMPLETE!")
+        print("="*80)
+        print(f"\n📊 Results:")
+        print(f"   Best validation accuracy: {metrics['best_val_accuracy']*100:.2f}%")
+        print(f"   Final validation accuracy: {metrics['val_accuracy']*100:.2f}%")
+        print(f"   Top-5 accuracy: {metrics['val_top5_accuracy']*100:.2f}%")
+        print(f"   Training time: {metrics['training_time_hours']:.2f} hours")
+        print(f"   Epochs trained: {metrics['epochs_trained']}")
+        
+        print(f"\n📁 All results saved to: {result_dir}")
+        print(f"\n📂 Result structure:")
+        print(f"   ├── checkpoints/{config['model']['name']}/best_model.h5  (best checkpoint)")
+        print(f"   ├── final_model.h5  (final trained model)")
+        print(f"   ├── model_weights.h5  (model weights only)")
+        print(f"   ├── model_architecture.json  (model architecture)")
+        print(f"   ├── training_history.png  (training curves)")
+        print(f"   ├── training_history.csv  (epoch-by-epoch metrics)")
+        print(f"   ├── training_history.json  (history in JSON)")
+        print(f"   ├── experiment_summary.json  (complete summary)")
+        print(f"   ├── experiment_summary.txt  (readable summary)")
+        print(f"   └── logs/{config['model']['name']}/  (TensorBoard logs)")
+        
+        print(f"\n🔍 Next steps:")
+        print(f"   1. Review training plots: {result_dir}/training_history.png")
+        print(f"   2. Run evaluation: python src/eval/evaluate.py --result-dir {result_dir}")
+        print(f"   3. View TensorBoard: tensorboard --logdir {result_dir}/logs")
+        print(f"   4. Check detailed summary: {result_dir}/experiment_summary.txt")
+        
+    except KeyboardInterrupt:
+        print(f"\n\n⚠️ Training interrupted by user")
+        print(f"   Partial results may be saved in: {result_dir}")
+    except Exception as e:
+        print(f"\n\n❌ Error during training: {e}")
+        import traceback
+        traceback.print_exc()
+        print(f"\n   Logs saved in: {result_dir}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

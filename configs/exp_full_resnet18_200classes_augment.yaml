@@ -1,0 +1,79 @@
+# FULL TRAINING: ResNet-18 on All 200 Classes (PAPER augment)
+# Based on successful 30-class paper optimization experiment
+# Native 64×64, ResNet-D, Zero-init, Strong augmentation, Cosine LR
+
+experiment_name: "exp_full_resnet18_200classes_augment"
+description: "Full training on 200 classes 3time Augmentataion - ResNet-D + Zero-init + Native 64×64 + Cosine LR"
+
+# Data Configuration
+data:
+  data_dir: "./data"
+  batch_size: 128  # Higher batch for native 64×64 (smaller tensors)
+  image_size: [64, 64]  # NATIVE RESOLUTION - no resize overhead!
+  cache: true
+  seed: 42
+  
+  # Full dataset - all 200 classes
+  num_classes: 200
+  # Expected: ~100,000 training samples (200 classes × 500 samples/class)
+  # Expected: ~10,000 validation samples (200 classes × 50 samples/class)
+  
+  # STRONG augmentation as per paper recommendations
+  augmentation:
+    horizontal_flip: true          # p=0.5
+    rotation_degrees: 15           # Stronger rotation
+    brightness_delta: 0.2          # ±0.2
+    contrast_range: [0.8, 1.2]     # Color jitter
+    saturation_range: [0.8, 1.2]   # Color jitter
+    augmentation_multiplier: 3     # Dataset multiplication
+
+# Model Configuration - PAPER OPTIMIZATIONS
+model:
+  name: "resnet18"
+  input_shape: [64, 64, 3]  # Native Tiny-ImageNet resolution
+  num_classes: 200  # Full classes
+  
+  # ARCHITECTURE-LEVEL OPTIMIZATIONS (from paper)
+  use_resnet_d: true           # ResNet-D downsampling (+0.5-1% accuracy)
+  zero_init_residual: true     # Zero-init BNs (+0.3-0.5% accuracy, better stability)
+  dropout_rate: 0.2            # Lighter dropout than default 0.5
+
+# Training Configuration - PAPER RECOMMENDATIONS
+training:
+  epochs: 300  # Paper uses 300 epochs for full convergence
+  batch_size: 128  # Larger batch possible with 64×64 images
+  
+  # SGD with momentum (paper's recommendation for ResNets)
+  optimizer: "sgd"
+  initial_lr: 0.05  # 0.1 × (128/256) - LR scaling by batch size
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 1.0e-4  # Standard L2 regularization
+  
+  # COSINE ANNEALING LR (paper's recommendation)
+  lr_schedule:
+    type: "cosine"
+    initial_lr: 0.05
+    epochs: 300
+    warmup_epochs: 5  # Warmup for stability
+    min_lr: 1.0e-6
+  
+  # Callbacks
+  early_stopping_patience: 50  # More patient for 300 epochs
+  model_checkpoint:
+    monitor: "val_accuracy"
+    save_best_only: true
+    mode: "max"
+
+# Logging
+logging:
+  log_dir: "./logs/resnet18_full_augment"
+  tensorboard: true
+  csv_logger: true
+  save_frequency: 10  # Save every 10 epochs
+
+# Checkpoint
+checkpoint:
+  save_dir: "./checkpoints/resnet18_full_augment"
+  save_best_only: true
+  monitor: "val_accuracy"

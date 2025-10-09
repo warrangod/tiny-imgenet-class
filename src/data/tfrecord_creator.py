@@ -58,7 +58,7 @@ class TinyImageNetTFDataset:
 
         # Paper's augmentation configuration (Simple & Effective)
         # Key changes from old approach:
-        # 1. NO dataset multiplication (augmentation_multiplier = 1)
+        # 1. Dataset multiplication support (augmentation_multiplier: 1=paper, 3=more data)
         # 2. Rotation reduced to ±10° (paper uses 10, not 20)
         # 3. No vertical flip (not in paper)
         # 4. Increased color jitter to match paper (0.2 instead of 0.1)
@@ -68,7 +68,7 @@ class TinyImageNetTFDataset:
             'brightness_delta': 0.2,  # Paper uses 0.2
             'contrast_range': (0.8, 1.2),  # Paper uses 0.2 range
             'saturation_range': (0.8, 1.2),  # Paper uses 0.2 range
-            'augmentation_multiplier': 1,  # ❌ NO MULTIPLICATION! Apply on-the-fly instead
+            'augmentation_multiplier': 1,  # Paper default: 1 (on-the-fly), can use 3+ for more data
         }
 
     def load_hf_dataset(self) -> Dict:
@@ -88,22 +88,30 @@ class TinyImageNetTFDataset:
         """
         Preprocess image with normalization and optional augmentation.
         
+        Smart resizing:
+        - If target size matches native 64×64: NO resize (preserves quality, faster)
+        - If target size differs: Resize to target (e.g., 224×224 for ViT)
+        
         Paper's augmentation strategy (Simple & Effective):
-        - Resize to 224×224 (required for ViT)
         - RandomHorizontalFlip (p=0.5)
         - RandomRotation (±10°)
         - ColorJitter (brightness=0.2, contrast=0.2, saturation=0.2)
         - Normalize with ImageNet stats
 
         Args:
-            image: Input image tensor
+            image: Input image tensor (native 64×64×3 from Tiny-ImageNet)
             augment: Whether to apply data augmentation
 
         Returns:
             Preprocessed image tensor
         """
-        # Resize to target size (224×224 for ViT)
-        image = tf.image.resize(image, self.img_size)
+        # Smart resize: Only resize if target size differs from native 64×64
+        # This preserves image quality and is faster when training at native resolution
+        native_size = 64
+        if self.img_size[0] != native_size or self.img_size[1] != native_size:
+            # Resize needed (e.g., 224×224 for ViT)
+            image = tf.image.resize(image, self.img_size)
+        # else: Keep native 64×64 (no resize needed for ResNet-18 at native resolution)
 
         if augment:
             # Random horizontal flip (paper uses this)
@@ -257,11 +265,13 @@ class TinyImageNetTFDataset:
     ) -> tf.data.Dataset:
         """
         Create TensorFlow Dataset from HuggingFace dataset.
-        
-        Paper's approach: NO dataset multiplication!
-        - Augmentation happens on-the-fly via random operations
-        - Each epoch sees different augmented versions naturally
-        - Much faster training (no artificial 20x expansion)
+
+        Data augmentation strategy:
+        - Paper's default: augmentation_multiplier = 1 (on-the-fly random augmentation)
+        - Optional: augmentation_multiplier > 1 (e.g., 3 for 3× data)
+          → Each image repeated N times, then EACH copy gets different random augmentation
+          → Pipeline: Cache originals → Repeat N× → Shuffle all → Random augment → Batch
+        - All augmentation uses random TF ops, ensuring variety across copies and epochs
 
         Args:
             hf_dataset: HuggingFace dataset split
@@ -286,16 +296,19 @@ class TinyImageNetTFDataset:
         if self.cache:
             dataset = dataset.cache()
 
-        # ❌ REMOVED: No dataset multiplication!
-        # Paper's approach: Apply augmentation on-the-fly instead of pre-multiplying
-        # Old code (removed):
-        # if augment and self.aug_config.get('augmentation_multiplier', 1) > 1:
-        #     multiplier = self.aug_config['augmentation_multiplier']
-        #     dataset = dataset.repeat(multiplier)
+        # Dataset multiplication for data augmentation
+        # Each original image is repeated N times, then each copy gets DIFFERENT random augmentation
+        # Pipeline: Cache originals → Repeat N× → Shuffle → Random augment → Batch
+        if augment and self.aug_config.get('augmentation_multiplier', 1) > 1:
+            multiplier = self.aug_config['augmentation_multiplier']
+            dataset = dataset.repeat(multiplier)
+            print(f"   💡 Dataset multiplied {multiplier}× (each image → {multiplier} different augmented versions)")
 
         # Shuffle
+        # Buffer size increased for multiplied datasets (3× data needs larger buffer)
         if shuffle:
-            buffer_size = 10000  # Sufficient for 100K samples
+            augmentation_multiplier = self.aug_config.get('augmentation_multiplier', 1) if augment else 1
+            buffer_size = min(50000, 10000 * augmentation_multiplier)  # Scale buffer with multiplier
             dataset = dataset.shuffle(buffer_size=buffer_size, reshuffle_each_iteration=True)
 
         # Preprocess images (with augmentation if enabled)

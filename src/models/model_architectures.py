@@ -132,7 +132,9 @@ def basic_residual_block(
     kernel_size: int = 3,
     stride: int = 1,
     conv_shortcut: bool = False,
-    name: Optional[str] = None
+    name: Optional[str] = None,
+    use_resnet_d: bool = False,
+    zero_init_residual: bool = False,
 ) -> tf.Tensor:
     """
     Basic residual block for ResNet18/34 (2 conv layers).
@@ -142,6 +144,10 @@ def basic_residual_block(
     - Conv2D(3x3) → BatchNorm
     - Add shortcut → ReLU
     
+    Paper optimizations:
+    - ResNet-D: Add 3×3 avg-pool before strided 1×1 conv in shortcut (reduces aliasing)
+    - Zero-init residual: Initialize last BN γ to 0 (stabilizes training)
+    
     Args:
         x: Input tensor
         filters: Number of filters
@@ -149,14 +155,26 @@ def basic_residual_block(
         stride: Stride for first conv layer
         conv_shortcut: Whether to use convolution in shortcut
         name: Block name prefix
+        use_resnet_d: Use ResNet-D downsampling (paper recommendation)
+        zero_init_residual: Zero-init last BN gamma (paper recommendation)
         
     Returns:
         Output tensor
     """
     if conv_shortcut:
-        shortcut = layers.Conv2D(
-            filters, 1, strides=stride, name=name + '_0_conv'
-        )(x)
+        # ResNet-D: Add avg pool before strided 1x1 conv to reduce aliasing
+        if use_resnet_d and stride > 1:
+            shortcut = layers.AveragePooling2D(
+                pool_size=stride, strides=stride, padding='same',
+                name=name + '_0_avgpool'
+            )(x)
+            shortcut = layers.Conv2D(
+                filters, 1, strides=1, name=name + '_0_conv'
+            )(shortcut)
+        else:
+            shortcut = layers.Conv2D(
+                filters, 1, strides=stride, name=name + '_0_conv'
+            )(x)
         shortcut = layers.BatchNormalization(name=name + '_0_bn')(shortcut)
     else:
         shortcut = x
@@ -167,7 +185,15 @@ def basic_residual_block(
     x = layers.Activation('relu', name=name + '_1_relu')(x)
     
     x = layers.Conv2D(filters, kernel_size, padding='same', name=name + '_2_conv')(x)
-    x = layers.BatchNormalization(name=name + '_2_bn')(x)
+    
+    # Zero-init residual: Initialize gamma to 0 for better training stability
+    if zero_init_residual:
+        x = layers.BatchNormalization(
+            gamma_initializer='zeros',
+            name=name + '_2_bn'
+        )(x)
+    else:
+        x = layers.BatchNormalization(name=name + '_2_bn')(x)
     
     # Add shortcut
     x = layers.Add(name=name + '_add')([shortcut, x])
@@ -237,6 +263,8 @@ def resnet_stack(
     blocks: int,
     stride: int = 2,
     use_bottleneck: bool = False,
+    use_resnet_d: bool = False,
+    zero_init_residual: bool = False,
     name: Optional[str] = None
 ) -> tf.Tensor:
     """
@@ -248,6 +276,8 @@ def resnet_stack(
         blocks: Number of blocks in stack
         stride: Stride for first block
         use_bottleneck: Use bottleneck blocks (ResNet50+) or basic blocks (ResNet18/34)
+        use_resnet_d: Use ResNet-D downsampling (paper recommendation)
+        zero_init_residual: Zero-init last BN gamma (paper recommendation)
         name: Stack name prefix
         
     Returns:
@@ -255,15 +285,31 @@ def resnet_stack(
     """
     block_fn = bottleneck_residual_block if use_bottleneck else basic_residual_block
     
-    x = block_fn(x, filters, stride=stride, conv_shortcut=True, name=name + '_block1')
+    # First block with stride and conv shortcut
+    if use_bottleneck:
+        x = block_fn(x, filters, stride=stride, conv_shortcut=True, name=name + '_block1')
+    else:
+        x = block_fn(x, filters, stride=stride, conv_shortcut=True, 
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name=name + '_block1')
+    
+    # Remaining blocks
     for i in range(2, blocks + 1):
-        x = block_fn(x, filters, name=name + f'_block{i}')
+        if use_bottleneck:
+            x = block_fn(x, filters, name=name + f'_block{i}')
+        else:
+            x = block_fn(x, filters, use_resnet_d=use_resnet_d, 
+                        zero_init_residual=zero_init_residual,
+                        name=name + f'_block{i}')
     return x
 
 
 def build_resnet18(
     input_shape: Tuple[int, int, int] = (64, 64, 3),
     num_classes: int = 200,
+    use_resnet_d: bool = False,
+    zero_init_residual: bool = False,
+    dropout_rate: float = 0.2,
 ) -> Model:
     """
     Build ResNet18 model from scratch (no pretrained weights).
@@ -273,6 +319,10 @@ def build_resnet18(
     - ResNet18 structure: [2, 2, 2, 2] basic blocks
     - Basic blocks: 2 conv layers each (no bottleneck)
     - No pretrained weights (train from scratch as per assignment)
+    
+    Paper optimizations (optional):
+    - ResNet-D: 3×3 avg-pool before strided 1×1 conv in shortcuts (~0.5-1% improvement)
+    - Zero-init residual BNs: γ=0 for last BN in blocks (better stability, ~0.3-0.5% improvement)
     
     ResNet18 vs ResNet50:
     - Fewer parameters (~11M vs ~23M)
@@ -285,6 +335,9 @@ def build_resnet18(
     Args:
         input_shape: Input image shape
         num_classes: Number of output classes
+        use_resnet_d: Use ResNet-D downsampling (paper recommendation)
+        zero_init_residual: Zero-init last BN gamma (paper recommendation)
+        dropout_rate: Dropout rate before final classifier (paper suggests 0.2)
         
     Returns:
         Keras Model
@@ -297,21 +350,43 @@ def build_resnet18(
     x = layers.Conv2D(64, 3, strides=1, padding='same', name='conv1_conv')(inputs)
     x = layers.BatchNormalization(name='conv1_bn')(x)
     x = layers.Activation('relu', name='conv1_relu')(x)
-    x = layers.MaxPooling2D(3, strides=2, padding='same', name='pool1_pool')(x)
+    
+    # Paper suggests skipping max-pool for small images (64×64)
+    # But we keep it for compatibility with existing checkpoints
+    # If input is 64×64, max-pool gives 32×32 which is reasonable
+    if input_shape[0] >= 64:
+        x = layers.MaxPooling2D(3, strides=2, padding='same', name='pool1_pool')(x)
     
     # ResNet18 blocks: [2, 2, 2, 2] basic blocks with [64, 128, 256, 512] filters
-    x = resnet_stack(x, 64, 2, stride=1, use_bottleneck=False, name='conv2')   # 32×32
-    x = resnet_stack(x, 128, 2, use_bottleneck=False, name='conv3')             # 16×16
-    x = resnet_stack(x, 256, 2, use_bottleneck=False, name='conv4')             # 8×8
-    x = resnet_stack(x, 512, 2, use_bottleneck=False, name='conv5')             # 4×4
+    x = resnet_stack(x, 64, 2, stride=1, use_bottleneck=False, 
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name='conv2')   # 32×32
+    x = resnet_stack(x, 128, 2, use_bottleneck=False,
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name='conv3')   # 16×16
+    x = resnet_stack(x, 256, 2, use_bottleneck=False,
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name='conv4')   # 8×8
+    x = resnet_stack(x, 512, 2, use_bottleneck=False,
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name='conv5')   # 4×4
     
     # Classification head
     x = layers.GlobalAveragePooling2D(name='avg_pool')(x)
-    x = layers.Dropout(0.5, name='dropout')(x)
+    x = layers.Dropout(dropout_rate, name='dropout')(x)
     outputs = layers.Dense(num_classes, activation='softmax', name='predictions')(x)
     
     # Create model
-    model = Model(inputs=inputs, outputs=outputs, name='ResNet18')
+    model_name = 'ResNet18'
+    if use_resnet_d or zero_init_residual:
+        optimizations = []
+        if use_resnet_d:
+            optimizations.append('D')
+        if zero_init_residual:
+            optimizations.append('ZeroInit')
+        model_name = f"ResNet18_{'_'.join(optimizations)}"
+    
+    model = Model(inputs=inputs, outputs=outputs, name=model_name)
     
     return model
 
@@ -653,6 +728,10 @@ def get_model(
         input_shape: Input image shape (224×224 for ViTs, flexible for CNNs)
         num_classes: Number of output classes
         **kwargs: Additional arguments for specific models
+            For ResNet18:
+                - use_resnet_d: bool (default False) - Use ResNet-D downsampling
+                - zero_init_residual: bool (default False) - Zero-init last BN gamma
+                - dropout_rate: float (default 0.2) - Dropout rate before classifier
 
     Returns:
         Keras Model
@@ -665,30 +744,63 @@ def get_model(
         - 'resnet18': ResNet-18 from scratch (~11M params)
         - 'resnet50': ResNet-50 from scratch (~23-25M params)
         - 'vit' or 'vit_base_16': ViT-Base/16 (~86M params, paper's target)
-        - 'vit_tiny_16': ViT-Tiny/16 (~5.5M params, smallest ViT)
-        - 'vit_small_16': ViT-Small/16 (~22M params, paper's winner)
+        - 'vit_small_16': ViT-Small/16 (~22M params, paper's winner!)
+        - 'vit_tiny_16': ViT-Tiny/16 (~5.5M params)
+
+    Examples:
+        # Standard ResNet-18
+        model = get_model('resnet18', input_shape=(64, 64, 3), num_classes=200)
+        
+        # Paper-optimized ResNet-18
+        model = get_model('resnet18', input_shape=(64, 64, 3), num_classes=200,
+                         use_resnet_d=True, zero_init_residual=True)
     """
     model_name = model_name.lower()
 
-    # Filter out non-model parameters (name, description from config)
-    filtered_kwargs = {k: v for k, v in kwargs.items() if k not in ['name', 'description']}
-
     if model_name == 'basic_cnn':
-        return build_basic_cnn(input_shape, num_classes, **filtered_kwargs)
+        return build_basic_cnn(
+            input_shape=input_shape,
+            num_classes=num_classes,
+            dropout_rate=kwargs.get('dropout_rate', 0.5),
+        )
+
     elif model_name == 'resnet18':
-        return build_resnet18(input_shape, num_classes)
+        return build_resnet18(
+            input_shape=input_shape,
+            num_classes=num_classes,
+            use_resnet_d=kwargs.get('use_resnet_d', False),
+            zero_init_residual=kwargs.get('zero_init_residual', False),
+            dropout_rate=kwargs.get('dropout_rate', 0.2),
+        )
+
     elif model_name == 'resnet50':
-        return build_resnet50(input_shape, num_classes)
-    elif model_name == 'vit_tiny_16':
-        return build_vit_tiny_16(input_shape, num_classes)
+        return build_resnet50(
+            input_shape=input_shape,
+            num_classes=num_classes,
+        )
+
+    elif model_name in ['vit', 'vit_base_16']:
+        return build_vit_base_16(
+            input_shape=input_shape,
+            num_classes=num_classes,
+        )
+
     elif model_name == 'vit_small_16':
-        return build_vit_small_16(input_shape, num_classes)
-    elif model_name in ['vit', 'vit_base_16', 'vision_transformer']:
-        return build_vit_base_16(input_shape, num_classes)
+        return build_vit_small_16(
+            input_shape=input_shape,
+            num_classes=num_classes,
+        )
+
+    elif model_name == 'vit_tiny_16':
+        return build_vit_tiny_16(
+            input_shape=input_shape,
+            num_classes=num_classes,
+        )
+
     else:
         raise ValueError(
-            f"Unknown model: {model_name}. Choose from: "
-            f"'basic_cnn', 'resnet18', 'resnet50', 'vit_tiny_16', 'vit_small_16', 'vit_base_16'"
+            f"Unknown model: {model_name}. "
+            f"Available: basic_cnn, resnet18, resnet50, vit_base_16, vit_small_16, vit_tiny_16"
         )
 
 
