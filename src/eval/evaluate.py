@@ -38,28 +38,90 @@ from sklearn.metrics import classification_report, confusion_matrix
 from tensorflow import keras
 
 from src.data.tfrecord_creator import TinyImageNetTFDataset
+from src.models.model_architectures import (
+    PatchEmbedding,
+    DropPath,
+    TransformerBlock,
+    get_model,
+)
 
 # ============================================================================
 # MODEL LOADING
 # ============================================================================
 
-def load_trained_model(model_path: str) -> keras.Model:
+def load_trained_model(model_path: str, config: Dict = None) -> keras.Model:
     """
     Load trained model from file.
-    
+
+    For models with custom layers (ViT), reconstructs the model from config
+    and loads weights only, avoiding custom layer deserialization issues.
+
     Args:
         model_path: Path to saved model (.h5 file)
-        
+        config: Experiment configuration (optional, for custom layer models)
+
     Returns:
         Loaded Keras model
     """
     print(f"\nLoading model from: {model_path}")
-    model = keras.models.load_model(model_path)
-    print(f"✅ Model loaded successfully")
-    print(f"   Parameters: {model.count_params():,}")
-    print(f"   Input shape: {model.input_shape}")
-    print(f"   Output shape: {model.output_shape}")
-    return model
+
+    # If config is provided, try reconstructing model and loading weights only
+    # This avoids issues with custom layer deserialization in H5 format
+    if config is not None:
+        try:
+            print("  Attempting to reconstruct model from config and load weights...")
+
+            # Extract model parameters from config
+            model_config = config['model']
+            model_name = model_config['name']
+
+            # Build model architecture
+            model = get_model(
+                model_name=model_name,
+                input_shape=tuple(model_config['input_shape']),
+                num_classes=model_config['num_classes'],
+                **{k: v for k, v in model_config.items()
+                   if k not in ['name', 'input_shape', 'num_classes']}
+            )
+
+            # Load weights only
+            model.load_weights(model_path)
+
+            # Compile model for evaluation
+            model.compile(
+                optimizer='adam',  # Optimizer doesn't matter for eval
+                loss='sparse_categorical_crossentropy',
+                metrics=['accuracy', keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy')]
+            )
+
+            print(f"✅ Model reconstructed and weights loaded successfully")
+            print(f"   Architecture: {model_name}")
+            print(f"   Parameters: {model.count_params():,}")
+            print(f"   Input shape: {model.input_shape}")
+            print(f"   Output shape: {model.output_shape}")
+            return model
+
+        except Exception as e:
+            print(f"  ⚠️  Failed to reconstruct model: {e}")
+            print("  Falling back to loading full model...")
+
+    # Fallback: Load full model with custom objects
+    custom_objects = {
+        'PatchEmbedding': PatchEmbedding,
+        'DropPath': DropPath,
+        'TransformerBlock': TransformerBlock,
+    }
+
+    try:
+        model = keras.models.load_model(model_path, custom_objects=custom_objects)
+        print(f"✅ Model loaded successfully")
+        print(f"   Parameters: {model.count_params():,}")
+        print(f"   Input shape: {model.input_shape}")
+        print(f"   Output shape: {model.output_shape}")
+        return model
+    except Exception as e:
+        print(f"❌ Failed to load model: {e}")
+        raise
 
 
 def load_config_from_result_dir(result_dir: Path) -> Dict:
@@ -668,9 +730,9 @@ Examples:
     print(f"Experiment: {config.get('experiment_name', 'N/A')}")
     print(f"Output: {output_dir}")
     print("="*80)
-    
-    # Load model
-    model = load_trained_model(str(model_path))
+
+    # Load model (pass config to handle custom layers)
+    model = load_trained_model(str(model_path), config=config)
     
     # Prepare validation dataset
     val_dataset, dataset_info = prepare_validation_dataset(config)

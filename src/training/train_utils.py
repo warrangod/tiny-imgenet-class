@@ -126,14 +126,23 @@ def get_lr_schedule_callback(
         return callbacks.LearningRateScheduler(lr_schedule, verbose=1)
     
     elif schedule_type == 'cosine':
-        # Cosine annealing (smooth decay)
+        # Cosine annealing with warmup (DeiT/ViT paper recommendation)
         epochs = kwargs.get('epochs', 200)
         eta_min = kwargs.get('eta_min', 1e-6)
-        
+        warmup_epochs = kwargs.get('warmup_epochs', 0)  # DeiT uses 5 epochs warmup
+
         def lr_schedule(epoch, lr):
-            """Cosine annealing"""
-            return eta_min + (initial_lr - eta_min) * (1 + np.cos(np.pi * epoch / epochs)) / 2
-        
+            """Cosine annealing with linear warmup"""
+            # Linear warmup phase
+            if warmup_epochs > 0 and epoch < warmup_epochs:
+                return initial_lr * (epoch + 1) / warmup_epochs
+            # Cosine annealing phase
+            else:
+                # Adjust epoch count for warmup period
+                adjusted_epoch = epoch - warmup_epochs if warmup_epochs > 0 else epoch
+                adjusted_total = epochs - warmup_epochs if warmup_epochs > 0 else epochs
+                return eta_min + (initial_lr - eta_min) * (1 + np.cos(np.pi * adjusted_epoch / adjusted_total)) / 2
+
         return callbacks.LearningRateScheduler(lr_schedule, verbose=1)
     
     else:
@@ -153,6 +162,7 @@ def create_callbacks(
     initial_lr: float = 0.1,
     lr_decay_epochs: Optional[List[int]] = None,
     lr_decay_factor: float = 0.1,
+    **kwargs
 ) -> List[callbacks.Callback]:
     """
     Create training callbacks for logging and checkpointing.
@@ -245,6 +255,7 @@ def create_callbacks(
             initial_lr=initial_lr,
             decay_epochs=lr_decay_epochs,
             decay_factor=lr_decay_factor,
+            **kwargs  # Pass through additional kwargs (warmup_epochs, etc.)
         )
         if lr_schedule_callback:
             callback_list.append(lr_schedule_callback)
@@ -272,29 +283,33 @@ def get_optimizer(
     learning_rate: float = 0.001,
     momentum: float = 0.9,
     weight_decay: float = 0.0,
+    clipnorm: Optional[float] = None,
     **kwargs
 ) -> optimizers.Optimizer:
     """
     Get optimizer with specified configuration.
-    
+
     Paper uses SGD with momentum=0.9 and weight_decay=5e-4
-    
+    DeiT/ViT paper uses AdamW with gradient clipping (global_norm=1.0)
+
     Args:
         optimizer_name: Name of optimizer ('adam', 'sgd', 'adamw')
         learning_rate: Initial learning rate
         momentum: Momentum factor (for SGD)
         weight_decay: Weight decay (L2 regularization)
+        clipnorm: Gradient clipping by global norm (DeiT uses 1.0 for ViT)
         **kwargs: Additional optimizer arguments
-        
+
     Returns:
         Keras optimizer
     """
     optimizer_name = optimizer_name.lower()
-    
+
     if optimizer_name == 'adam':
         return optimizers.Adam(
             learning_rate=learning_rate,
             weight_decay=weight_decay if weight_decay > 0 else None,
+            clipnorm=clipnorm,
             **kwargs
         )
     elif optimizer_name == 'sgd':
@@ -302,12 +317,14 @@ def get_optimizer(
             learning_rate=learning_rate,
             momentum=momentum,
             weight_decay=weight_decay if weight_decay > 0 else None,
+            clipnorm=clipnorm,
             **kwargs
         )
     elif optimizer_name == 'adamw':
         return optimizers.AdamW(
             learning_rate=learning_rate,
             weight_decay=weight_decay,
+            clipnorm=clipnorm,
             **kwargs
         )
     else:
@@ -320,6 +337,9 @@ def compile_model(
     learning_rate: float = 0.001,
     loss: str = 'sparse_categorical_crossentropy',
     metrics_list: Optional[List[str]] = None,
+    label_smoothing: float = 0.0,
+    clipnorm: Optional[float] = None,
+    **optimizer_kwargs
 ) -> keras.Model:
     """
     Compile model with optimizer, loss, and metrics.
@@ -347,6 +367,9 @@ def compile_model(
         learning_rate: Learning rate
         loss: Loss function
         metrics_list: List of metrics to track
+        label_smoothing: Label smoothing factor (DeiT uses 0.1 for ViT)
+        clipnorm: Gradient clipping by global norm (DeiT uses 1.0 for ViT)
+        **optimizer_kwargs: Additional optimizer arguments (momentum, weight_decay, etc.)
 
     Returns:
         Compiled model
@@ -359,13 +382,19 @@ def compile_model(
             keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy'),  # Top-5 accuracy
         ]
 
-    # Get optimizer
-    opt = get_optimizer(optimizer, learning_rate)
+    # Get optimizer with gradient clipping
+    opt = get_optimizer(optimizer, learning_rate, clipnorm=clipnorm, **optimizer_kwargs)
+
+    # Handle label smoothing - create custom loss if needed
+    if label_smoothing > 0:
+        loss_fn = losses.SparseCategoricalCrossentropy(label_smoothing=label_smoothing)
+    else:
+        loss_fn = loss
 
     # Compile model
     model.compile(
         optimizer=opt,
-        loss=loss,
+        loss=loss_fn,
         metrics=metrics_list,
     )
 

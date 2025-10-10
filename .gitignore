@@ -22,8 +22,7 @@ env/
 
 # Data and outputs
 data/
-logs/
-checkpoints/
+experiment/
 results/
 *.h5
 *.pb

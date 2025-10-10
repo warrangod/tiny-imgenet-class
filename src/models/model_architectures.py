@@ -387,7 +387,94 @@ def build_resnet18(
         model_name = f"ResNet18_{'_'.join(optimizations)}"
     
     model = Model(inputs=inputs, outputs=outputs, name=model_name)
-    
+
+    return model
+
+
+def build_resnet34(
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+    use_resnet_d: bool = False,
+    zero_init_residual: bool = False,
+    dropout_rate: float = 0.2,
+) -> Model:
+    """
+    Build ResNet34 model from scratch (no pretrained weights).
+
+    Architecture adapted for 64×64 images:
+    - Modified first conv layer (3×3 kernel with stride=1 instead of 7×7 with stride=2)
+    - ResNet34 structure: [3, 4, 6, 3] basic blocks
+    - Basic blocks: 2 conv layers each (no bottleneck)
+    - No pretrained weights (train from scratch as per assignment)
+
+    ResNet34 vs ResNet18:
+    - More layers: 34 vs 18 layers
+    - More parameters: ~21M vs ~11M
+    - Better capacity for complex patterns
+    - Block structure: [3, 4, 6, 3] vs [2, 2, 2, 2]
+
+    Paper optimizations (optional):
+    - ResNet-D: 3×3 avg-pool before strided 1×1 conv in shortcuts (~0.5-1% improvement)
+    - Zero-init residual BNs: γ=0 for last BN in blocks (better stability, ~0.3-0.5% improvement)
+
+    EDA Insight: More depth can capture more complex patterns in 200-class dataset
+
+    Args:
+        input_shape: Input image shape
+        num_classes: Number of output classes
+        use_resnet_d: Use ResNet-D downsampling (paper recommendation)
+        zero_init_residual: Zero-init last BN gamma (paper recommendation)
+        dropout_rate: Dropout rate before final classifier (paper suggests 0.2)
+
+    Returns:
+        Keras Model
+    """
+    # Input layer
+    inputs = layers.Input(shape=input_shape, name='input')
+
+    # Initial conv layer (modified for 64×64 images)
+    # Standard ResNet uses 7×7 kernel with stride 2, we use 3×3 with stride 1
+    x = layers.Conv2D(64, 3, strides=1, padding='same', name='conv1_conv')(inputs)
+    x = layers.BatchNormalization(name='conv1_bn')(x)
+    x = layers.Activation('relu', name='conv1_relu')(x)
+
+    # Paper suggests skipping max-pool for small images (64×64)
+    # But we keep it for compatibility with existing checkpoints
+    # If input is 64×64, max-pool gives 32×32 which is reasonable
+    if input_shape[0] >= 64:
+        x = layers.MaxPooling2D(3, strides=2, padding='same', name='pool1_pool')(x)
+
+    # ResNet34 blocks: [3, 4, 6, 3] basic blocks with [64, 128, 256, 512] filters
+    x = resnet_stack(x, 64, 3, stride=1, use_bottleneck=False,
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name='conv2')   # 32×32
+    x = resnet_stack(x, 128, 4, use_bottleneck=False,
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name='conv3')   # 16×16
+    x = resnet_stack(x, 256, 6, use_bottleneck=False,
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name='conv4')   # 8×8
+    x = resnet_stack(x, 512, 3, use_bottleneck=False,
+                    use_resnet_d=use_resnet_d, zero_init_residual=zero_init_residual,
+                    name='conv5')   # 4×4
+
+    # Classification head
+    x = layers.GlobalAveragePooling2D(name='avg_pool')(x)
+    x = layers.Dropout(dropout_rate, name='dropout')(x)
+    outputs = layers.Dense(num_classes, activation='softmax', name='predictions')(x)
+
+    # Create model
+    model_name = 'ResNet34'
+    if use_resnet_d or zero_init_residual:
+        optimizations = []
+        if use_resnet_d:
+            optimizations.append('D')
+        if zero_init_residual:
+            optimizations.append('ZeroInit')
+        model_name = f"ResNet34_{'_'.join(optimizations)}"
+
+    model = Model(inputs=inputs, outputs=outputs, name=model_name)
+
     return model
 
 
@@ -444,20 +531,64 @@ def build_resnet50(
 # 3. VISION TRANSFORMER (ViT) MODEL
 # ============================================================================
 
+class DropPath(layers.Layer):
+    """
+    Stochastic Depth (DropPath) layer for Vision Transformers.
+
+    Randomly drops entire residual branches during training to improve generalization.
+    DeiT paper uses drop_path_rate ~0.1 for ViT-Small/16.
+
+    Implementation based on:
+    - "Deep Networks with Stochastic Depth" (Huang et al., 2016)
+    - "Training data-efficient image transformers" (Touvron et al., 2021 - DeiT)
+
+    Args:
+        drop_prob: Probability of dropping a path (default: 0.0 = disabled)
+    """
+
+    def __init__(self, drop_prob: float = 0.0, **kwargs):
+        super().__init__(**kwargs)
+        self.drop_prob = drop_prob
+
+    def call(self, x, training=None):
+        """Apply drop path during training."""
+        if self.drop_prob == 0.0 or not training:
+            return x
+
+        # Calculate keep probability
+        keep_prob = 1 - self.drop_prob
+
+        # Generate random tensor for dropout mask
+        # Shape: (batch_size, 1, 1, ...) to broadcast across all dims except batch
+        shape = (tf.shape(x)[0],) + (1,) * (len(x.shape) - 1)
+        random_tensor = keep_prob + tf.random.uniform(shape, dtype=x.dtype)
+        binary_tensor = tf.floor(random_tensor)  # Binarize: 0 or 1
+
+        # Scale output to maintain expected value
+        output = x / keep_prob * binary_tensor
+
+        return output
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({'drop_prob': self.drop_prob})
+        return config
+
+
 class PatchEmbedding(layers.Layer):
     """Convert image to patches and embed them."""
-    
-    def __init__(self, patch_size: int = 8, embed_dim: int = 256, **kwargs):
+
+    def __init__(self, patch_size=8, embed_dim=256, **kwargs):
         super().__init__(**kwargs)
         self.patch_size = patch_size
         self.embed_dim = embed_dim
         self.projection = layers.Dense(embed_dim)
-        
+
     def call(self, images):
         # Get batch size and dimensions
         batch_size = tf.shape(images)[0]
         height = tf.shape(images)[1]
-        
+
         # Extract patches
         patches = tf.image.extract_patches(
             images=images,
@@ -466,27 +597,50 @@ class PatchEmbedding(layers.Layer):
             rates=[1, 1, 1, 1],
             padding='VALID'
         )
-        
+
         # Reshape: (batch, num_patches_h, num_patches_w, patch_size*patch_size*channels)
         patch_dims = patches.shape[-1]
         num_patches = (height // self.patch_size) ** 2
         patches = tf.reshape(patches, [batch_size, num_patches, patch_dims])
-        
+
         # Project patches to embed_dim
         embeddings = self.projection(patches)
-        
+
         return embeddings
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({
+            'patch_size': self.patch_size,
+            'embed_dim': self.embed_dim,
+        })
+        return config
 
 
 class TransformerBlock(layers.Layer):
-    """Transformer encoder block."""
-    
-    def __init__(self, embed_dim: int, num_heads: int, mlp_dim: int, dropout: float = 0.1, **kwargs):
+    """
+    Transformer encoder block with optional Stochastic Depth (DropPath).
+
+    DeiT paper recommends DropPath instead of regular Dropout on residual connections
+    for improved regularization in Vision Transformers.
+    """
+
+    def __init__(
+        self,
+        embed_dim: int,
+        num_heads: int,
+        mlp_dim: int,
+        dropout: float = 0.1,
+        drop_path_rate: float = 0.0,
+        **kwargs
+    ):
         super().__init__(**kwargs)
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.mlp_dim = mlp_dim
-        
+        self.dropout = dropout
+        self.drop_path_rate = drop_path_rate
+
         # Multi-head attention
         # key_dim is per-head dimension: embed_dim // num_heads
         # For ViT-Small: 384 // 6 = 64 per head
@@ -497,25 +651,43 @@ class TransformerBlock(layers.Layer):
             layers.Dense(embed_dim),
             layers.Dropout(dropout),
         ])
-        
+
         self.layernorm1 = layers.LayerNormalization(epsilon=1e-6)
         self.layernorm2 = layers.LayerNormalization(epsilon=1e-6)
-        self.dropout1 = layers.Dropout(dropout)
-        self.dropout2 = layers.Dropout(dropout)
-        
+
+        # Use DropPath for residual connections if specified, otherwise use regular Dropout
+        if drop_path_rate > 0:
+            self.drop_path1 = DropPath(drop_path_rate)
+            self.drop_path2 = DropPath(drop_path_rate)
+        else:
+            self.drop_path1 = layers.Dropout(dropout)
+            self.drop_path2 = layers.Dropout(dropout)
+
     def call(self, inputs, training=None):
-        # Multi-head attention with residual
+        # Multi-head attention with residual and DropPath
         x1 = self.layernorm1(inputs)
         attention_output = self.att(x1, x1)
-        attention_output = self.dropout1(attention_output, training=training)
+        attention_output = self.drop_path1(attention_output, training=training)
         x2 = inputs + attention_output
-        
-        # MLP with residual
+
+        # MLP with residual and DropPath
         x3 = self.layernorm2(x2)
         mlp_output = self.mlp(x3, training=training)
+        mlp_output = self.drop_path2(mlp_output, training=training)
         x3 = x2 + mlp_output
-        
+
         return x3
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({
+            'embed_dim': self.embed_dim,
+            'num_heads': self.num_heads,
+            'mlp_dim': self.mlp_dim,
+            'dropout': self.dropout,
+            'drop_path_rate': self.drop_path_rate,
+        })
+        return config
 
 
 def build_vision_transformer(
@@ -527,16 +699,17 @@ def build_vision_transformer(
     num_blocks: int = 12,
     mlp_dim: int = 3072,
     dropout: float = 0.1,
+    drop_path_rate: float = 0.0,
 ) -> Model:
     """
     Build Vision Transformer (ViT) model from scratch.
-    
+
     Architecture (paper-accurate):
     - Patch embedding (16×16 patches for 224×224 images → 196 patches)
     - Positional embeddings
     - Transformer encoder blocks
     - Classification head
-    
+
     Paper Configuration (ViT-Base/16):
     - Input: 224×224×3
     - Patch size: 16×16
@@ -545,7 +718,11 @@ def build_vision_transformer(
     - Num blocks: 12
     - MLP dim: 3072
     - Parameters: ~85.82M
-    
+
+    DeiT Training Recommendations:
+    - Use drop_path_rate ~0.1 for stochastic depth (improves generalization)
+    - Disable regular dropout (dropout=0.0) when using drop_path
+
     Args:
         input_shape: Input image shape (default: 224×224 for ViT)
         num_classes: Number of output classes
@@ -554,18 +731,19 @@ def build_vision_transformer(
         num_heads: Number of attention heads
         num_blocks: Number of transformer blocks
         mlp_dim: MLP hidden dimension
-        dropout: Dropout rate
-        
+        dropout: Dropout rate (DeiT recommends 0.0 when using drop_path)
+        drop_path_rate: Stochastic depth rate (DeiT uses ~0.1)
+
     Returns:
         Keras Model
     """
     # Input layer
     inputs = layers.Input(shape=input_shape, name='input')
-    
+
     # Patch embedding
     num_patches = (input_shape[0] // patch_size) ** 2  # 224/16 = 14, so 14*14 = 196 patches
     patches = PatchEmbedding(patch_size, embed_dim, name='patch_embedding')(inputs)
-    
+
     # Positional embeddings
     positions = tf.range(start=0, limit=num_patches, delta=1)
     pos_embedding = layers.Embedding(
@@ -573,30 +751,31 @@ def build_vision_transformer(
         output_dim=embed_dim,
         name='position_embedding'
     )(positions)
-    
+
     # Add positional embeddings to patches
     x = patches + pos_embedding
     x = layers.Dropout(dropout, name='embed_dropout')(x)
-    
-    # Transformer blocks
+
+    # Transformer blocks with stochastic depth
     for i in range(num_blocks):
         x = TransformerBlock(
             embed_dim=embed_dim,
             num_heads=num_heads,
             mlp_dim=mlp_dim,
             dropout=dropout,
+            drop_path_rate=drop_path_rate,
             name=f'transformer_block_{i}'
         )(x)
-    
+
     # Classification head (paper-accurate: LayerNorm → GlobalAvgPool → Dense)
     x = layers.LayerNormalization(epsilon=1e-6, name='head_layernorm')(x)
     x = layers.GlobalAveragePooling1D(name='global_avg_pool')(x)  # Average over patches
     x = layers.Dropout(dropout, name='head_dropout')(x)
     outputs = layers.Dense(num_classes, activation='softmax', name='predictions')(x)
-    
+
     # Create model
     model = Model(inputs=inputs, outputs=outputs, name='VisionTransformer')
-    
+
     return model
 
 
@@ -742,6 +921,7 @@ def get_model(
     Available models:
         - 'basic_cnn': Simple CNN baseline (~3-5M params)
         - 'resnet18': ResNet-18 from scratch (~11M params)
+        - 'resnet34': ResNet-34 from scratch (~21M params)
         - 'resnet50': ResNet-50 from scratch (~23-25M params)
         - 'vit' or 'vit_base_16': ViT-Base/16 (~86M params, paper's target)
         - 'vit_small_16': ViT-Small/16 (~22M params, paper's winner!)
@@ -750,9 +930,9 @@ def get_model(
     Examples:
         # Standard ResNet-18
         model = get_model('resnet18', input_shape=(64, 64, 3), num_classes=200)
-        
-        # Paper-optimized ResNet-18
-        model = get_model('resnet18', input_shape=(64, 64, 3), num_classes=200,
+
+        # Paper-optimized ResNet-34
+        model = get_model('resnet34', input_shape=(64, 64, 3), num_classes=200,
                          use_resnet_d=True, zero_init_residual=True)
     """
     model_name = model_name.lower()
@@ -773,6 +953,15 @@ def get_model(
             dropout_rate=kwargs.get('dropout_rate', 0.2),
         )
 
+    elif model_name == 'resnet34':
+        return build_resnet34(
+            input_shape=input_shape,
+            num_classes=num_classes,
+            use_resnet_d=kwargs.get('use_resnet_d', False),
+            zero_init_residual=kwargs.get('zero_init_residual', False),
+            dropout_rate=kwargs.get('dropout_rate', 0.2),
+        )
+
     elif model_name == 'resnet50':
         return build_resnet50(
             input_shape=input_shape,
@@ -780,10 +969,19 @@ def get_model(
         )
 
     elif model_name in ['vit', 'vit_base_16']:
-        return build_vit_base_16(
-            input_shape=input_shape,
-            num_classes=num_classes,
-        )
+        # If kwargs are provided, use build_vision_transformer for custom config
+        # Otherwise use build_vit_base_16 for default ViT-Base/16
+        if kwargs:
+            return build_vision_transformer(
+                input_shape=input_shape,
+                num_classes=num_classes,
+                **kwargs  # Pass through patch_size, embed_dim, num_heads, etc.
+            )
+        else:
+            return build_vit_base_16(
+                input_shape=input_shape,
+                num_classes=num_classes,
+            )
 
     elif model_name == 'vit_small_16':
         return build_vit_small_16(
@@ -800,7 +998,7 @@ def get_model(
     else:
         raise ValueError(
             f"Unknown model: {model_name}. "
-            f"Available: basic_cnn, resnet18, resnet50, vit_base_16, vit_small_16, vit_tiny_16"
+            f"Available: basic_cnn, resnet18, resnet34, resnet50, vit_base_16, vit_small_16, vit_tiny_16"
         )
 
 

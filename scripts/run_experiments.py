@@ -100,16 +100,16 @@ def train_experiment(config: Dict) -> Dict:
     
     # Build model
     print(f"\nBuilding model: {config['model']['name']}...")
-    
-    # Extract model-specific parameters from config
+
+    # Extract model-specific parameters from config (for architecture optimizations)
+    # Pass through all config parameters except the base ones (name, input_shape, num_classes)
+    # This enables ViT parameters (patch_size, embed_dim, drop_path_rate, etc.) and ResNet optimizations
     model_kwargs = {}
-    if 'use_resnet_d' in config['model']:
-        model_kwargs['use_resnet_d'] = config['model']['use_resnet_d']
-    if 'zero_init_residual' in config['model']:
-        model_kwargs['zero_init_residual'] = config['model']['zero_init_residual']
-    if 'dropout_rate' in config['model']:
-        model_kwargs['dropout_rate'] = config['model']['dropout_rate']
-    
+    reserved_keys = {'name', 'input_shape', 'num_classes'}
+    for key, value in config['model'].items():
+        if key not in reserved_keys:
+            model_kwargs[key] = value
+
     model = get_model(
         model_name=config['model']['name'],
         input_shape=tuple(config['model']['input_shape']),
@@ -121,20 +121,60 @@ def train_experiment(config: Dict) -> Dict:
     if model_kwargs:
         print(f"Model optimizations: {model_kwargs}")
     
-    # Create optimizer
+    # Create optimizer (with gradient clipping if specified)
     print(f"\nSetting up optimizer: {config['training']['optimizer']}...")
     optimizer = get_optimizer(
         optimizer_name=config['training']['optimizer'],
         learning_rate=config['training']['initial_lr'],
         momentum=config['training'].get('momentum', 0.9),
         weight_decay=config['training'].get('weight_decay', 0.0),
+        clipnorm=config['training'].get('clipnorm', None),  # DeiT uses 1.0 for ViT
     )
+
+    # Print optimizer config
+    print(f"  Learning rate: {config['training']['initial_lr']}")
+    print(f"  Weight decay: {config['training'].get('weight_decay', 0.0)}")
+    if config['training'].get('clipnorm'):
+        print(f"  Gradient clipping: {config['training']['clipnorm']} (global norm)")
     
-    # Compile model
+    # Compile model (with label smoothing if specified)
     print("Compiling model...")
+    label_smoothing = config['training'].get('label_smoothing', 0.0)
+
+    if label_smoothing > 0:
+        # Custom loss function with label smoothing
+        # TensorFlow 2.20 doesn't support label_smoothing in SparseCategoricalCrossentropy
+        # We need to implement it manually
+        def sparse_categorical_crossentropy_with_label_smoothing(y_true, y_pred):
+            """
+            Sparse categorical crossentropy with label smoothing.
+
+            Label smoothing replaces hard 0/1 targets with:
+            - Correct class: 1 - label_smoothing + label_smoothing/num_classes
+            - Other classes: label_smoothing/num_classes
+            """
+            num_classes = tf.shape(y_pred)[-1]
+            y_true = tf.cast(y_true, tf.int32)
+
+            # Convert sparse labels to one-hot
+            y_true_one_hot = tf.one_hot(y_true, depth=num_classes)
+
+            # Apply label smoothing
+            y_true_smooth = y_true_one_hot * (1.0 - label_smoothing) + label_smoothing / tf.cast(num_classes, tf.float32)
+
+            # Compute categorical crossentropy
+            loss = tf.keras.losses.categorical_crossentropy(y_true_smooth, y_pred, from_logits=False)
+
+            return loss
+
+        loss_fn = sparse_categorical_crossentropy_with_label_smoothing
+        print(f"  Label smoothing: {label_smoothing}")
+    else:
+        loss_fn = 'sparse_categorical_crossentropy'
+
     model.compile(
         optimizer=optimizer,
-        loss='sparse_categorical_crossentropy',
+        loss=loss_fn,
         metrics=[
             'accuracy',
             tf.keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy'),
@@ -144,17 +184,21 @@ def train_experiment(config: Dict) -> Dict:
     # Create callbacks
     print("Creating callbacks...")
     lr_schedule = config['training'].get('lr_schedule', {})
-    
+
     callbacks_list = create_callbacks(
         model_name=config['model']['name'],
-        checkpoint_dir='./checkpoints',
-        log_dir='./logs',
+        checkpoint_dir='./experiments/checkpoints',
+        log_dir='./experiments/logs',
         monitor_metric='val_accuracy',
         early_stopping_patience=config['training'].get('early_stopping_patience', 30),
         lr_schedule_type=lr_schedule.get('type', 'none'),
         initial_lr=config['training']['initial_lr'],
         lr_decay_epochs=lr_schedule.get('decay_epochs', [100, 150]),
         lr_decay_factor=lr_schedule.get('decay_factor', 0.1),
+        # Pass through all lr_schedule parameters (warmup_epochs, epochs, etc.)
+        warmup_epochs=lr_schedule.get('warmup_epochs', 0),
+        epochs=lr_schedule.get('epochs', config['training']['epochs']),
+        eta_min=lr_schedule.get('min_lr', 1e-6),
     )
     
     # Train model
@@ -246,9 +290,9 @@ def run_all_experiments(experiment_configs: List[str]) -> List[Dict]:
         try:
             results = train_experiment(config)
             all_results.append(results)
-            
+
             # Save intermediate results
-            results_file = Path('./logs/experiment_results.json')
+            results_file = Path('./experiments/logs/experiment_results.json')
             results_file.parent.mkdir(parents=True, exist_ok=True)
             with open(results_file, 'w') as f:
                 json.dump(all_results, f, indent=2)
@@ -297,9 +341,10 @@ def generate_comparison_report(results: List[Dict]):
     if winner['inference_time_ms'] != 'N/A':
         print(f"Inference time: {winner['inference_time_ms']:.2f}ms")
     print(f"\nDescription: {winner['description']}")
-    
+
     # Save report
-    report_file = Path('./logs/comparison_report.txt')
+    report_file = Path('./experiments/logs/comparison_report.txt')
+    report_file.parent.mkdir(parents=True, exist_ok=True)
     with open(report_file, 'w') as f:
         f.write("EXPERIMENT COMPARISON REPORT\n")
         f.write("="*80 + "\n\n")

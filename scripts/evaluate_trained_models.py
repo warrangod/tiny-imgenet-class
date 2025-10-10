@@ -107,9 +107,9 @@ def evaluate_model(model_name, config_path, checkpoint_path):
 
 def update_comparison_report(results_list):
     """Update comparison report with all results."""
-    
+
     # Load existing experiment_results.json
-    results_file = Path('/app/logs/experiment_results.json')
+    results_file = Path('/app/experiments/logs/experiment_results.json')
     if results_file.exists():
         with open(results_file, 'r') as f:
             existing_results = json.load(f)
@@ -162,7 +162,8 @@ def update_comparison_report(results_list):
     print(f"\n✅ Updated {results_file}")
     
     # Generate comparison report
-    report_file = Path('/app/logs/comparison_report.txt')
+    report_file = Path('/app/experiments/logs/comparison_report.txt')
+    report_file.parent.mkdir(parents=True, exist_ok=True)
     with open(report_file, 'w') as f:
         f.write("EXPERIMENT COMPARISON REPORT\n")
         f.write("="*80 + "\n\n")
@@ -193,12 +194,12 @@ def main():
         {
             'name': 'basic_cnn',
             'config': '/app/configs/experiments/exp0c_basic_cnn_30classes.yaml',
-            'checkpoint': '/app/checkpoints/basic_cnn/best_model.h5'
+            'checkpoint': '/app/experiments/checkpoints/basic_cnn/best_model.h5'
         },
         {
             'name': 'resnet18',
             'config': '/app/configs/experiments/exp0_quick_test_30classes.yaml',
-            'checkpoint': '/app/checkpoints/resnet18/best_model.h5'
+            'checkpoint': '/app/experiments/checkpoints/resnet18/best_model.h5'
         }
     ]
     

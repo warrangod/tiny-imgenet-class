@@ -215,14 +215,13 @@ def train_model(
     print(f"Building {model_name} model...")
     
     # Extract model-specific parameters from config (for architecture optimizations)
+    # Pass through all config parameters except the base ones (name, input_shape, num_classes)
     model_kwargs = {}
-    if 'use_resnet_d' in config['model']:
-        model_kwargs['use_resnet_d'] = config['model']['use_resnet_d']
-    if 'zero_init_residual' in config['model']:
-        model_kwargs['zero_init_residual'] = config['model']['zero_init_residual']
-    if 'dropout_rate' in config['model']:
-        model_kwargs['dropout_rate'] = config['model']['dropout_rate']
-    
+    reserved_keys = {'name', 'input_shape', 'num_classes'}
+    for key, value in config['model'].items():
+        if key not in reserved_keys:
+            model_kwargs[key] = value
+
     model = get_model(
         model_name=config['model']['name'],
         input_shape=tuple(config['model']['input_shape']),
@@ -246,29 +245,66 @@ def train_model(
     # Get training config
     train_config = config['training']
     
-    # Create optimizer
+    # Create optimizer (with gradient clipping if specified)
     print(f"\nSetting up optimizer: {train_config['optimizer']}...")
     optimizer = get_optimizer(
         optimizer_name=train_config['optimizer'],
         learning_rate=train_config['initial_lr'],
         momentum=train_config.get('momentum', 0.9),
         weight_decay=train_config.get('weight_decay', 0.0),
+        clipnorm=train_config.get('clipnorm', None),
     )
-    
-    # Compile model
+
+    # Compile model (with label smoothing if specified)
     print("Compiling model...")
+    label_smoothing = train_config.get('label_smoothing', 0.0)
+
+    if label_smoothing > 0:
+        # Custom loss function with label smoothing
+        # TensorFlow 2.20 doesn't support label_smoothing in SparseCategoricalCrossentropy
+        # We need to implement it manually
+        def sparse_categorical_crossentropy_with_label_smoothing(y_true, y_pred):
+            """
+            Sparse categorical crossentropy with label smoothing.
+
+            Label smoothing replaces hard 0/1 targets with:
+            - Correct class: 1 - label_smoothing + label_smoothing/num_classes
+            - Other classes: label_smoothing/num_classes
+            """
+            num_classes = tf.shape(y_pred)[-1]
+            y_true = tf.cast(y_true, tf.int32)
+
+            # Convert sparse labels to one-hot
+            y_true_one_hot = tf.one_hot(y_true, depth=num_classes)
+
+            # Apply label smoothing
+            y_true_smooth = y_true_one_hot * (1.0 - label_smoothing) + label_smoothing / tf.cast(num_classes, tf.float32)
+
+            # Compute categorical crossentropy
+            loss = tf.keras.losses.categorical_crossentropy(y_true_smooth, y_pred, from_logits=False)
+
+            return loss
+
+        loss_fn = sparse_categorical_crossentropy_with_label_smoothing
+    else:
+        loss_fn = 'sparse_categorical_crossentropy'
+
     model.compile(
         optimizer=optimizer,
-        loss='sparse_categorical_crossentropy',
+        loss=loss_fn,
         metrics=[
             'accuracy',
             tf.keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy'),
         ],
     )
-    
+
     print(f"  Optimizer: {train_config['optimizer']}")
     print(f"  Initial LR: {train_config['initial_lr']}")
     print(f"  Weight decay: {train_config.get('weight_decay', 0.0)}")
+    if train_config.get('clipnorm'):
+        print(f"  Gradient clipping: {train_config['clipnorm']} (global norm)")
+    if label_smoothing > 0:
+        print(f"  Label smoothing: {label_smoothing}")
     print(f"  Loss: sparse_categorical_crossentropy")
     print(f"  Metrics: accuracy, top-5 accuracy")
     

@@ -1,0 +1,113 @@
+# ViT-Small/8 Training on 200 Classes (DeiT Paper Recommendations - GPU Memory Optimized)
+# Based on "Training data-efficient image transformers & distillation through attention" (DeiT)
+# Uses PATCH SIZE 8 instead of 16 to avoid upscaling (better for limited GPU memory)
+
+experiment_name: "exp_vit_small8_200classes_deit"
+description: "ViT-Small/8 with DeiT training recipe - Native 64×64 + Patch 8 + AdamW + Cosine LR + Warmup + DropPath Augmentataionx3"
+
+# Data Configuration
+data:
+  data_dir: "./data"
+  batch_size: 128  # Can increase to 256 with native 64×64 (less memory than 224×224)
+  image_size: [64, 64]  # NATIVE resolution - no upscaling needed!
+  cache: true
+  seed: 42
+
+  # Full dataset - all 200 classes
+  num_classes: 200
+  # Expected: ~100,000 training samples (200 classes × 500 samples/class)
+  # Expected: ~10,000 validation samples (200 classes × 50 samples/class)
+
+  # Strong augmentation (DeiT paper recommendations)
+  # Note: Currently basic augmentation. Advanced augmentation (RandAugment, MixUp, CutMix)
+  # can be added later for even better results.
+  augmentation:
+    horizontal_flip: true          # p=0.5
+    rotation_degrees: 10           # ±10°
+    brightness_delta: 0.2          # ±0.2
+    contrast_range: [0.8, 1.2]     # Color jitter
+    saturation_range: [0.8, 1.2]   # Color jitter
+    augmentation_multiplier: 3     # Paper default (on-the-fly augmentation)
+
+# Model Configuration - ViT-Small/8 (Paper Alternative for Limited GPU Memory)
+model:
+  name: "vit"  # Use generic build_vision_transformer
+  input_shape: [64, 64, 3]  # Native Tiny-ImageNet resolution
+  num_classes: 200
+
+  # ViT-Small/8 Architecture (Paper recommendation for 64×64 images)
+  # - Patch size: 8×8 → yields 64 tokens (8×8 grid) from 64×64 image
+  # - 384 embed_dim
+  # - 6 attention heads
+  # - 12 transformer blocks
+  # - 1536 MLP dim
+  # - Similar params to ViT-Small/16 but more tokens for better performance on small images
+  patch_size: 8              # 8-pixel patches (paper recommendation for Tiny-ImageNet)
+  embed_dim: 384
+  num_heads: 6
+  num_blocks: 12
+  mlp_dim: 1536
+
+  # DeiT REGULARIZATION (Critical for small datasets)
+  dropout: 0.0               # DeiT disables dropout when using stochastic depth
+  drop_path_rate: 0.1        # Stochastic depth (DropPath) - DeiT uses ~0.1
+
+# Training Configuration - DeiT PAPER RECOMMENDATIONS
+training:
+  epochs: 300  # DeiT uses 300 epochs (can increase to 600 for better convergence)
+  batch_size: 128  # Match data.batch_size
+
+  # AdamW Optimizer (DeiT/ViT standard)
+  optimizer: "adamw"
+  initial_lr: 0.0005  # 5e-4 (DeiT recommendation, scaled for batch 128: 5e-4 × 128/512)
+  weight_decay: 0.05  # DeiT uses 0.03-0.05
+  momentum: 0.9  # Not used by AdamW, but kept for compatibility
+  nesterov: false
+
+  # Gradient Clipping (DeiT paper - stabilizes training)
+  clipnorm: 1.0  # Global norm clipping
+
+  # Label Smoothing (DeiT uses ε=0.1)
+  label_smoothing: 0.1
+
+  # COSINE ANNEALING LR with WARMUP (DeiT recommendation)
+  lr_schedule:
+    type: "cosine"
+    initial_lr: 0.0005  # Match training.initial_lr
+    epochs: 300         # Total epochs
+    warmup_epochs: 5    # Linear warmup for 5 epochs (DeiT standard)
+    min_lr: 1.0e-6      # Minimum LR at end of cosine decay
+
+  # Callbacks
+  early_stopping_patience: 20  # More patient for long training
+  model_checkpoint:
+    monitor: "val_accuracy"
+    save_best_only: true
+    mode: "max"
+
+# Logging
+logging:
+  log_dir: "./logs/vit_small16_deit"
+  tensorboard: true
+  csv_logger: true
+  save_frequency: 10  # Save every 10 epochs
+
+# Checkpoint
+checkpoint:
+  save_dir: "./checkpoints/vit_small16_deit"
+  save_best_only: true
+  monitor: "val_accuracy"
+
+# Expected Performance (based on DeiT paper + GPU memory optimization)
+# - GPU Memory: ~6-8GB (native 64×64 vs ~12-15GB for 224×224)
+# - Training time: ~20-25 hours on RTX 3080 (300 epochs, 64×64 images - much faster!)
+# - Expected accuracy: 50-60% (from scratch on 200 classes without advanced augmentation)
+# - With RandAugment + MixUp + CutMix: Could reach 60-70%
+#
+# Paper Notes (Gani et al.):
+# - Paper uses 8-pixel patches on Tiny-ImageNet to get 64 tokens (8×8 grid)
+# - This provides enough tokens for self-attention without upscaling
+# - More tokens introduce local inductive bias and improve performance on small images
+# - DeiT achieves ~72% on ImageNet-1K (1000 classes) from scratch
+# - Our task: Tiny-ImageNet (200 classes, 500 samples/class) is harder due to limited data
+# - Advanced augmentation (RandAugment, MixUp, CutMix) would help significantly
