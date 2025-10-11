@@ -276,26 +276,47 @@ def train_experiment(config: Dict) -> Dict:
 
 def run_all_experiments(experiment_configs: List[str]) -> List[Dict]:
     """Run all experiments and collect results."""
+    # Load existing results if available
+    results_file = Path('./experiments/logs/experiment_results.json')
     all_results = []
-    
+
+    if results_file.exists():
+        print(f"\n📂 Loading existing results from {results_file}")
+        try:
+            with open(results_file, 'r') as f:
+                all_results = json.load(f)
+            print(f"   Found {len(all_results)} previous experiment(s)")
+        except Exception as e:
+            print(f"⚠️  Could not load existing results: {e}")
+            all_results = []
+
     for config_path in experiment_configs:
         print(f"\n{'#'*80}")
         print(f"# Loading experiment: {config_path}")
         print(f"{'#'*80}\n")
-        
+
         # Load configuration
         config = load_config(config_path)
-        
+
+        # Check if experiment already exists (avoid duplicates)
+        experiment_name = config['experiment_name']
+        existing_names = [r['experiment_name'] for r in all_results]
+
+        if experiment_name in existing_names:
+            print(f"⚠️  Experiment '{experiment_name}' already exists in results!")
+            print(f"   Skipping to avoid duplicate. Remove from experiment_results.json to re-run.")
+            continue
+
         # Run experiment
         try:
             results = train_experiment(config)
             all_results.append(results)
 
-            # Save intermediate results
-            results_file = Path('./experiments/logs/experiment_results.json')
+            # Save intermediate results (append mode - preserves existing + new)
             results_file.parent.mkdir(parents=True, exist_ok=True)
             with open(results_file, 'w') as f:
                 json.dump(all_results, f, indent=2)
+            print(f"\n💾 Results saved ({len(all_results)} total experiments)")
                 
         except Exception as e:
             print(f"\n❌ Error in experiment {config_path}: {str(e)}")

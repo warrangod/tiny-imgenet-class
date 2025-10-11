@@ -17,16 +17,18 @@ ENV/
 env/
 
 # Jupyter
+*.ipynb
 .ipynb_checkpoints/
 *.ipynb_checkpoints
 
 # Data and outputs
 data/
-experiment/
+experiments/
 results/
 *.h5
 *.pb
 *.ckpt
 
+notebooks/
 docs/
 configs/experiments/

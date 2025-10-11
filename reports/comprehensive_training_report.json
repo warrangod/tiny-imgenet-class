@@ -1,0 +1,437 @@
+{
+  "generated_at": "2025-10-11T05:33:09.035571",
+  "total_experiments": 4,
+  "experiments": [
+    {
+      "experiment_name": "exp_full_resnet18_200classes_augment",
+      "timestamp": "20251009-043617",
+      "result_path": "results/exp_full_resnet18_200classes_augment/20251009-043617",
+      "training": {
+        "duration_seconds": 14094.184074,
+        "duration_str": "3h 54m",
+        "num_epochs": 277,
+        "start_time": "2025-10-09T04:36:17",
+        "end_time": "2025-10-09T08:31:11.184074"
+      },
+      "model": {
+        "name": "resnet18",
+        "num_classes": 200,
+        "parameters": 11290248
+      },
+      "metrics": {
+        "accuracy": {
+          "val_loss": 3.466611862182617,
+          "val_accuracy": 0.5202323794364929,
+          "val_top5_accuracy": 0.7437900900840759
+        },
+        "timing": {
+          "mean_time_ms": 63.71629476547241,
+          "std_time_ms": 1.904901762640886,
+          "min_time_ms": 60.863494873046875,
+          "max_time_ms": 72.03054428100586,
+          "median_time_ms": 63.37463855743408,
+          "batch_size": 128,
+          "time_per_image_ms": 0.4977835528552532
+        },
+        "per_class": {
+          "mean_accuracy": 0.5201058823529412,
+          "best_accuracy": 0.9,
+          "worst_accuracy": 0.08,
+          "std_accuracy": 0.16894097943622788
+        }
+      },
+      "dataset": {
+        "val_size": 10000,
+        "num_classes": 200
+      },
+      "config": {
+        "description": "Full training on 200 classes 3time Augmentataion - ResNet-D + Zero-init + Native 64\u00d764 + Cosine LR",
+        "model_config": {
+          "name": "resnet18",
+          "input_shape": [
+            64,
+            64,
+            3
+          ],
+          "num_classes": 200,
+          "use_resnet_d": true,
+          "zero_init_residual": true,
+          "dropout_rate": 0.2
+        },
+        "training_config": {
+          "epochs": 300,
+          "batch_size": 128,
+          "optimizer": "sgd",
+          "initial_lr": 0.05,
+          "momentum": 0.9,
+          "nesterov": true,
+          "weight_decay": 0.0001,
+          "lr_schedule": {
+            "type": "cosine",
+            "initial_lr": 0.05,
+            "epochs": 300,
+            "warmup_epochs": 5,
+            "min_lr": 1e-06
+          },
+          "early_stopping_patience": 50,
+          "model_checkpoint": {
+            "monitor": "val_accuracy",
+            "save_best_only": true,
+            "mode": "max"
+          }
+        },
+        "data_config": {
+          "data_dir": "./data",
+          "batch_size": 128,
+          "image_size": [
+            64,
+            64
+          ],
+          "cache": true,
+          "seed": 42,
+          "num_classes": 200,
+          "augmentation": {
+            "horizontal_flip": true,
+            "rotation_degrees": 15,
+            "brightness_delta": 0.2,
+            "contrast_range": [
+              0.8,
+              1.2
+            ],
+            "saturation_range": [
+              0.8,
+              1.2
+            ],
+            "augmentation_multiplier": 3
+          }
+        }
+      }
+    },
+    {
+      "experiment_name": "exp_full_resnet18_200classes_optimized",
+      "timestamp": "20251008-235238",
+      "result_path": "results/exp_full_resnet18_200classes_optimized/20251008-235238",
+      "training": {
+        "duration_seconds": 4393.694671,
+        "duration_str": "1h 13m",
+        "num_epochs": 248,
+        "start_time": "2025-10-08T23:52:38",
+        "end_time": "2025-10-09T01:05:51.694671"
+      },
+      "model": {
+        "name": "resnet18",
+        "num_classes": 200,
+        "parameters": 11290248
+      },
+      "metrics": {
+        "accuracy": {
+          "val_loss": 3.36061954498291,
+          "val_accuracy": 0.48337340354919434,
+          "val_top5_accuracy": 0.7205528616905212
+        },
+        "timing": {
+          "mean_time_ms": 63.08100700378418,
+          "std_time_ms": 2.1414003260404058,
+          "min_time_ms": 60.09840965270996,
+          "max_time_ms": 70.45531272888184,
+          "median_time_ms": 62.535643577575684,
+          "batch_size": 128,
+          "time_per_image_ms": 0.4928203672170639
+        },
+        "per_class": {
+          "mean_accuracy": 0.48350000000000004,
+          "best_accuracy": 0.88,
+          "worst_accuracy": 0.12,
+          "std_accuracy": 0.16754029366095788
+        }
+      },
+      "dataset": {
+        "val_size": 10000,
+        "num_classes": 200
+      },
+      "config": {
+        "description": "Full training on 200 classes with ALL paper optimizations - ResNet-D + Zero-init + Native 64\u00d764 + Cosine LR",
+        "model_config": {
+          "name": "resnet18",
+          "input_shape": [
+            64,
+            64,
+            3
+          ],
+          "num_classes": 200,
+          "use_resnet_d": true,
+          "zero_init_residual": true,
+          "dropout_rate": 0.2
+        },
+        "training_config": {
+          "epochs": 300,
+          "batch_size": 128,
+          "optimizer": "sgd",
+          "initial_lr": 0.05,
+          "momentum": 0.9,
+          "nesterov": true,
+          "weight_decay": 0.0001,
+          "lr_schedule": {
+            "type": "cosine",
+            "initial_lr": 0.05,
+            "epochs": 300,
+            "warmup_epochs": 5,
+            "min_lr": 1e-06
+          },
+          "early_stopping_patience": 50,
+          "model_checkpoint": {
+            "monitor": "val_accuracy",
+            "save_best_only": true,
+            "mode": "max"
+          }
+        },
+        "data_config": {
+          "data_dir": "./data",
+          "batch_size": 128,
+          "image_size": [
+            64,
+            64
+          ],
+          "cache": true,
+          "seed": 42,
+          "num_classes": 200,
+          "augmentation": {
+            "horizontal_flip": true,
+            "rotation_degrees": 15,
+            "brightness_delta": 0.2,
+            "contrast_range": [
+              0.8,
+              1.2
+            ],
+            "saturation_range": [
+              0.8,
+              1.2
+            ],
+            "augmentation_multiplier": 1
+          }
+        }
+      }
+    },
+    {
+      "experiment_name": "exp_full_resnet34_200classes_augment",
+      "timestamp": "20251010-000935",
+      "result_path": "results/exp_full_resnet34_200classes_augment/20251010-000935",
+      "training": {
+        "duration_seconds": 13950.931435,
+        "duration_str": "3h 52m",
+        "num_epochs": 161,
+        "start_time": "2025-10-10T00:09:35",
+        "end_time": "2025-10-10T04:02:05.931435"
+      },
+      "model": {
+        "name": "resnet34",
+        "num_classes": 200,
+        "parameters": 21409544
+      },
+      "metrics": {
+        "accuracy": {
+          "val_loss": 3.2715394496917725,
+          "val_accuracy": 0.543870210647583,
+          "val_top5_accuracy": 0.7606169581413269
+        },
+        "timing": {
+          "mean_time_ms": 77.07608699798584,
+          "std_time_ms": 2.079473974527678,
+          "min_time_ms": 74.46932792663574,
+          "max_time_ms": 83.96005630493164,
+          "median_time_ms": 76.51829719543457,
+          "batch_size": 128,
+          "time_per_image_ms": 0.6021569296717644
+        },
+        "per_class": {
+          "mean_accuracy": 0.5439941176470589,
+          "best_accuracy": 0.9,
+          "worst_accuracy": 0.16,
+          "std_accuracy": 0.1620488156405934
+        }
+      },
+      "dataset": {
+        "val_size": 10000,
+        "num_classes": 200
+      },
+      "config": {
+        "description": "Full training on 200 classes - ResNet-34 with ResNet-D + Zero-init + 3x Augmentation + Cosine LR",
+        "model_config": {
+          "name": "resnet34",
+          "input_shape": [
+            64,
+            64,
+            3
+          ],
+          "num_classes": 200,
+          "use_resnet_d": true,
+          "zero_init_residual": true,
+          "dropout_rate": 0.2
+        },
+        "training_config": {
+          "epochs": 250,
+          "batch_size": 128,
+          "optimizer": "sgd",
+          "initial_lr": 0.05,
+          "momentum": 0.9,
+          "nesterov": true,
+          "weight_decay": 0.0001,
+          "lr_schedule": {
+            "type": "cosine",
+            "initial_lr": 0.05,
+            "epochs": 250,
+            "warmup_epochs": 5,
+            "min_lr": 1e-06
+          },
+          "early_stopping_patience": 20,
+          "model_checkpoint": {
+            "monitor": "val_accuracy",
+            "save_best_only": true,
+            "mode": "max"
+          }
+        },
+        "data_config": {
+          "data_dir": "./data",
+          "batch_size": 128,
+          "image_size": [
+            64,
+            64
+          ],
+          "cache": true,
+          "seed": 42,
+          "num_classes": 200,
+          "augmentation": {
+            "horizontal_flip": true,
+            "rotation_degrees": 15,
+            "brightness_delta": 0.2,
+            "contrast_range": [
+              0.8,
+              1.2
+            ],
+            "saturation_range": [
+              0.8,
+              1.2
+            ],
+            "augmentation_multiplier": 3
+          }
+        }
+      }
+    },
+    {
+      "experiment_name": "exp_vit_small8_200classes_deit",
+      "timestamp": "20251009-160353",
+      "result_path": "results/exp_vit_small8_200classes_deit/20251009-160353",
+      "training": {
+        "duration_seconds": 13558.85838,
+        "duration_str": "3h 45m",
+        "num_epochs": 111,
+        "start_time": "2025-10-09T16:03:53",
+        "end_time": "2025-10-09T19:49:51.858380"
+      },
+      "model": {
+        "name": "vit",
+        "num_classes": 200,
+        "parameters": 21445448
+      },
+      "metrics": {
+        "accuracy": {
+          "val_loss": 3.611886739730835,
+          "val_accuracy": 0.30438703298568726,
+          "val_top5_accuracy": 0.5042067170143127
+        },
+        "timing": {
+          "mean_time_ms": 75.313880443573,
+          "std_time_ms": 1.759415282239552,
+          "min_time_ms": 72.30544090270996,
+          "max_time_ms": 82.70454406738281,
+          "median_time_ms": 74.7063159942627,
+          "batch_size": 128,
+          "time_per_image_ms": 0.588389690965414
+        },
+        "per_class": {
+          "mean_accuracy": 0.30460588235294117,
+          "best_accuracy": 0.82,
+          "worst_accuracy": 0.02,
+          "std_accuracy": 0.17862933641199483
+        }
+      },
+      "dataset": {
+        "val_size": 10000,
+        "num_classes": 200
+      },
+      "config": {
+        "description": "ViT-Small/8 with DeiT training recipe - Native 64\u00d764 + Patch 8 + AdamW + Cosine LR + Warmup + DropPath Augmentataionx3",
+        "model_config": {
+          "name": "vit",
+          "input_shape": [
+            64,
+            64,
+            3
+          ],
+          "num_classes": 200,
+          "patch_size": 8,
+          "embed_dim": 384,
+          "num_heads": 6,
+          "num_blocks": 12,
+          "mlp_dim": 1536,
+          "dropout": 0.0,
+          "drop_path_rate": 0.1
+        },
+        "training_config": {
+          "epochs": 300,
+          "batch_size": 128,
+          "optimizer": "adamw",
+          "initial_lr": 0.0005,
+          "weight_decay": 0.05,
+          "momentum": 0.9,
+          "nesterov": false,
+          "clipnorm": 1.0,
+          "label_smoothing": 0.1,
+          "lr_schedule": {
+            "type": "cosine",
+            "initial_lr": 0.0005,
+            "epochs": 300,
+            "warmup_epochs": 5,
+            "min_lr": 1e-06
+          },
+          "early_stopping_patience": 20,
+          "model_checkpoint": {
+            "monitor": "val_accuracy",
+            "save_best_only": true,
+            "mode": "max"
+          }
+        },
+        "data_config": {
+          "data_dir": "./data",
+          "batch_size": 128,
+          "image_size": [
+            64,
+            64
+          ],
+          "cache": true,
+          "seed": 42,
+          "num_classes": 200,
+          "augmentation": {
+            "horizontal_flip": true,
+            "rotation_degrees": 10,
+            "brightness_delta": 0.2,
+            "contrast_range": [
+              0.8,
+              1.2
+            ],
+            "saturation_range": [
+              0.8,
+              1.2
+            ],
+            "augmentation_multiplier": 3
+          }
+        }
+      }
+    }
+  ],
+  "summary": {
+    "total_training_time_hours": 12.777130155555556,
+    "best_accuracy": 0.543870210647583,
+    "average_accuracy": 0.4629657566547394
+  }
+}
