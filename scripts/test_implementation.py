@@ -77,17 +77,23 @@ print("\n1.2 Testing dataset creation...")
 print("-" * 80)
 
 try:
-    train_ds, val_ds = dataset_creator.create_datasets()
-    print("✅ Datasets created successfully")
+    train_ds, val_ds, test_ds = dataset_creator.create_datasets()
+    print("✅ Datasets created successfully (train/val/test)")
 
-    # Test batch
+    # Test train batch
     sample_batch = next(iter(train_ds.take(1)))
     images, labels = sample_batch
     print(f"   Train batch shape: images={images.shape}, labels={labels.shape}")
 
+    # Test val batch
     sample_batch_val = next(iter(val_ds.take(1)))
     images_val, labels_val = sample_batch_val
     print(f"   Val batch shape: images={images_val.shape}, labels={labels_val.shape}")
+
+    # Test test batch
+    sample_batch_test = next(iter(test_ds.take(1)))
+    images_test, labels_test = sample_batch_test
+    print(f"   Test batch shape: images={images_test.shape}, labels={labels_test.shape}")
 
     assert images.shape == (128, 64, 64, 3), "❌ FAIL: Wrong image shape"
     assert labels.shape[0] == 128, "❌ FAIL: Wrong label shape"
@@ -107,15 +113,21 @@ dataset_30class = TinyImageNetTFDataset(
     num_classes=30,  # Only 30 classes
 )
 
-train_30, val_30 = dataset_30class.create_datasets()
-print(f"✅ 30-class dataset created")
+train_30, val_30, test_30 = dataset_30class.create_datasets()
+print(f"✅ 30-class dataset created (train/val/test)")
 print(f"   Num classes: {dataset_30class.num_classes}")
 
-sample = next(iter(val_30.take(1)))
-print(f"   Sample labels range: {sample[1].numpy().min()} - {sample[1].numpy().max()}")
-assert sample[1].numpy().max() < 30, "❌ FAIL: Labels should be < 30 for 30-class dataset"
+# Test validation set
+sample_val = next(iter(val_30.take(1)))
+print(f"   Val labels range: {sample_val[1].numpy().min()} - {sample_val[1].numpy().max()}")
+assert sample_val[1].numpy().max() < 30, "❌ FAIL: Val labels should be < 30 for 30-class dataset"
 
-print("\n✅ TEST 1 PASSED: Data Pipeline Working")
+# Test test set
+sample_test = next(iter(test_30.take(1)))
+print(f"   Test labels range: {sample_test[1].numpy().min()} - {sample_test[1].numpy().max()}")
+assert sample_test[1].numpy().max() < 30, "❌ FAIL: Test labels should be < 30 for 30-class dataset"
+
+print("\n✅ TEST 1 PASSED: Data Pipeline Working (3-way split verified)")
 
 # ============================================================================
 # TEST 2: MODEL ARCHITECTURES
@@ -317,7 +329,7 @@ mini_dataset = TinyImageNetTFDataset(
     },
 )
 
-train_mini, val_mini = mini_dataset.create_datasets()
+train_mini, val_mini, test_mini = mini_dataset.create_datasets()
 
 # Create small model
 print("Building model...")

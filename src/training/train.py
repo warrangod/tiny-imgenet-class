@@ -84,21 +84,24 @@ def load_config(config_path: str):
 
 def prepare_datasets(config: dict):
     """
-    Prepare training and validation datasets.
-    
+    Prepare training, validation, and test datasets.
+    - Training: for model training (with augmentation)
+    - Validation: for monitoring during training (no augmentation)
+    - Test: for final evaluation only (no augmentation, never seen during training)
+
     Args:
         config: Configuration dictionary
-        
+
     Returns:
-        Tuple of (train_ds, val_ds, dataset_info)
+        Tuple of (train_ds, val_ds, test_ds, dataset_info)
     """
     print("\n" + "="*80)
     print("PREPARING DATASETS")
     print("="*80 + "\n")
-    
+
     # Extract data configuration
     data_config = config['data']
-    
+
     # Create TinyImageNet dataset
     print("Creating data pipeline...")
     dataset_creator = TinyImageNetTFDataset(
@@ -109,30 +112,31 @@ def prepare_datasets(config: dict):
         augmentation_config=data_config.get('augmentation', {}),
         num_classes=data_config.get('num_classes', None),
         selected_classes=data_config.get('selected_classes', None),
+        train_val_split_ratio=data_config.get('train_val_split_ratio', 0.8),
     )
-    
+
     # Create datasets
     print("Loading dataset from HuggingFace...")
-    train_dataset, val_dataset = dataset_creator.create_datasets()
-    
+    train_dataset, val_dataset, test_dataset = dataset_creator.create_datasets()
+
     # Get dataset sizes
     hf_dataset = dataset_creator.load_hf_dataset()
-    
-    # Calculate actual dataset size (accounting for class filtering AND augmentation multiplier)
+
+    # Calculate actual dataset size (accounting for class filtering, split ratio, AND augmentation multiplier)
+    train_val_split_ratio = data_config.get('train_val_split_ratio', 0.8)
+
     if dataset_creator.selected_classes is not None:
-        train_info = dataset_creator.filter_dataset_by_classes(
-            hf_dataset['train'],
-            dataset_creator.selected_classes
-        )
-        val_info = dataset_creator.filter_dataset_by_classes(
-            hf_dataset['valid'],
-            dataset_creator.selected_classes
-        )
-        train_size_original = train_info['total_samples']
-        val_size = val_info['total_samples']
+        # Count filtered samples from HF 'train' split
+        hf_train_filtered = sum(1 for s in hf_dataset['train'] if s['label'] in dataset_creator.selected_classes)
+        train_size_original = int(hf_train_filtered * train_val_split_ratio)
+        val_size = int(hf_train_filtered * (1 - train_val_split_ratio))
+        # Test set from HF 'valid'
+        test_size = sum(1 for s in hf_dataset['valid'] if s['label'] in dataset_creator.selected_classes)
     else:
-        train_size_original = len(hf_dataset['train'])
-        val_size = len(hf_dataset['valid'])
+        hf_train_total = len(hf_dataset['train'])
+        train_size_original = int(hf_train_total * train_val_split_ratio)
+        val_size = int(hf_train_total * (1 - train_val_split_ratio))
+        test_size = len(hf_dataset['valid'])
 
     # Apply augmentation multiplier to training size
     augmentation_config = data_config.get('augmentation', {})
@@ -146,16 +150,20 @@ def prepare_datasets(config: dict):
         'train_size_original': train_size_original,
         'augmentation_multiplier': augmentation_multiplier,
         'val_size': val_size,
+        'test_size': test_size,
         'batch_size': data_config['batch_size'],
         'image_size': data_config['image_size'],
         'steps_per_epoch': train_size // data_config['batch_size'],
         'validation_steps': val_size // data_config['batch_size'],
+        'test_steps': test_size // data_config['batch_size'],
         'augmentation': augmentation_config,
+        'train_val_split_ratio': train_val_split_ratio,
     }
-    
+
     # Print summary
     print(f"\n✅ Datasets prepared successfully!")
     print(f"   Number of classes: {dataset_info['num_classes']}")
+    print(f"   Train/Val/Test split: {train_val_split_ratio:.1%} / {1-train_val_split_ratio:.1%} / 100% (HF 'valid')")
 
     # Show augmentation multiplier effect
     if dataset_info['augmentation_multiplier'] > 1:
@@ -167,18 +175,20 @@ def prepare_datasets(config: dict):
         print(f"   Training samples: {dataset_info['train_size']:,}")
 
     print(f"   Validation samples: {dataset_info['val_size']:,}")
+    print(f"   Test samples: {dataset_info['test_size']:,}")
     print(f"   Batch size: {dataset_info['batch_size']}")
     print(f"   Steps per epoch: {dataset_info['steps_per_epoch']:,}")
     print(f"   Validation steps: {dataset_info['validation_steps']:,}")
+    print(f"   Test steps: {dataset_info['test_steps']:,}")
 
     # Print augmentation info
     if dataset_info['augmentation']:
-        print(f"\n   Augmentation:")
+        print(f"\n   Augmentation (training only):")
         for key, value in dataset_info['augmentation'].items():
             if key != 'augmentation_multiplier':  # Already shown above
                 print(f"     - {key}: {value}")
-    
-    return train_dataset, val_dataset, dataset_info
+
+    return train_dataset, val_dataset, test_dataset, dataset_info
 
 
 # ============================================================================
@@ -539,7 +549,9 @@ def save_experiment_summary(config: dict, metrics: dict, dataset_info: dict, sav
             'input_shape': config['model']['input_shape'],
             'parameters': metrics['parameters'],
         },
-        'dataset': dataset_info,
+        'dataset': {
+            **dataset_info,
+        },
         'training': {
             'epochs': config['training']['epochs'],
             'epochs_trained': metrics['epochs_trained'],
@@ -588,10 +600,13 @@ def save_experiment_summary(config: dict, metrics: dict, dataset_info: dict, sav
         
         f.write("DATASET\n")
         f.write("-" * 80 + "\n")
+        f.write(f"  Split ratio: {summary['dataset']['train_val_split_ratio']:.1%} train / {1-summary['dataset']['train_val_split_ratio']:.1%} val / test (HF 'valid')\n")
         f.write(f"  Training samples: {summary['dataset']['train_size']:,}\n")
         f.write(f"  Validation samples: {summary['dataset']['val_size']:,}\n")
+        f.write(f"  Test samples: {summary['dataset']['test_size']:,} (for final evaluation only)\n")
         f.write(f"  Batch size: {summary['dataset']['batch_size']}\n")
-        f.write(f"  Image size: {summary['dataset']['image_size']}\n\n")
+        f.write(f"  Image size: {summary['dataset']['image_size']}\n")
+        f.write(f"  NOTE: {summary['dataset']['note']}\n\n")
         
         f.write("TRAINING\n")
         f.write("-" * 80 + "\n")
@@ -690,7 +705,7 @@ Examples:
         print("⚠️ No GPU found, using CPU")
     
     # Prepare datasets
-    train_dataset, val_dataset, dataset_info = prepare_datasets(config)
+    train_dataset, val_dataset, test_dataset, dataset_info = prepare_datasets(config)
     
     # Train model
     try:
@@ -745,7 +760,7 @@ Examples:
         
         print(f"\n🔍 Next steps:")
         print(f"   1. Review training plots: {result_dir}/training_history.png")
-        print(f"   2. Run evaluation: python src/eval/evaluate.py --result-dir {result_dir}")
+        print(f"   2. Run final test evaluation: python src/eval/evaluate.py --result-dir {result_dir}")
         print(f"   3. View TensorBoard: tensorboard --logdir {result_dir}/logs")
         print(f"   4. Check detailed summary: {result_dir}/experiment_summary.txt")
         

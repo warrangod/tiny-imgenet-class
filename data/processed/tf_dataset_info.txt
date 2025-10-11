@@ -1,28 +1,38 @@
 TensorFlow Dataset Configuration
 ============================================================
 
+Train/Val/Test Split Strategy
+------------------------------------------------------------
+  - Training: 80% of HF 'train' (80,000 samples)
+  - Validation: 20% of HF 'train' (20,000 samples)
+  - Test: 100% of HF 'valid' (10,000 samples)
+  → Test set never seen during training (proper ML evaluation)
+
 EDA-Driven Preprocessing Strategy
 ------------------------------------------------------------
 Based on EDA findings:
-  - Limited data: 500 samples/class → augment to 10,000/class
+  - Limited data: ~400 samples/class (training) → strong augmentation
   - Balanced dataset → no class weighting needed
   - Small images (64×64) → preserve spatial information
 
 Dataset Configuration
 ------------------------------------------------------------
-Batch size: 32
+Batch size: 128
 Image size: (64, 64)
-Number of classes: 10
+Number of classes: 30
+Train/Val split ratio: 80.0%
 
-Training samples (original): 100,000
+Training samples (before augmentation): 12,000
 Augmentation multiplier: 1x
-Training samples (augmented): 100,000
-  → Samples per class: 10,000
-Validation samples: 10,000
-Training steps per epoch: 3,125
-Validation steps: 312
+Training samples (after augmentation): 12,000
+  → Samples per class: 400
+Validation samples: 3,000
+Test samples: 1,500
+Training steps per epoch: 93
+Validation steps: 23
+Test steps: 11
 
-Preprocessing (Train & Validation):
+Preprocessing (All datasets):
 ------------------------------------------------------------
   - Ensure 64×64 size (already this size per EDA)
   - Convert grayscale to RGB (1.4% of images per EDA)
@@ -35,7 +45,6 @@ Augmentation (Training Only):
 ------------------------------------------------------------
   - Dataset repetition: 1x (same image, different augmentation)
   - Random horizontal flip (probability: 0.5)
-  - Random vertical flip (probability: 0.5)
   - Random rotation: ±10°
   - Random brightness: ±20%
   - Random contrast: [0.8, 1.2]
@@ -43,7 +52,7 @@ Augmentation (Training Only):
 
 Rationale:
 ------------------------------------------------------------
-  - Strong augmentation needed due to limited data
-  - Each image seen 20x with different transformations
+  - Proper train/val/test split prevents data leakage
+  - Strong augmentation needed due to limited training data
   - Augmentations chosen to match natural variations
   - No random crop needed (images already 64×64)

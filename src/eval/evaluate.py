@@ -139,21 +139,21 @@ def load_config_from_result_dir(result_dir: Path) -> Dict:
 # DATASET PREPARATION
 # ============================================================================
 
-def prepare_validation_dataset(config: Dict) -> Tuple[tf.data.Dataset, Dict]:
+def prepare_test_dataset(config: Dict) -> Tuple[tf.data.Dataset, Dict]:
     """
-    Prepare validation dataset for evaluation.
-    
+    Prepare TEST dataset for evaluation.
     Args:
         config: Experiment configuration
-        
+
     Returns:
-        Tuple of (val_dataset, dataset_info)
+        Tuple of (test_dataset, dataset_info)
     """
-    print("\nPreparing validation dataset...")
-    
+    print("\nPreparing TEST dataset (final evaluation)...")
+    print("   → Using HF 'valid' split")
+
     data_config = config['data']
-    
-    # Create dataset (no augmentation for validation)
+
+    # Create dataset (no augmentation for test evaluation)
     dataset_creator = TinyImageNetTFDataset(
         data_dir=data_config['data_dir'],
         batch_size=data_config['batch_size'],
@@ -162,37 +162,38 @@ def prepare_validation_dataset(config: Dict) -> Tuple[tf.data.Dataset, Dict]:
         augmentation_config={},  # No augmentation for evaluation
         num_classes=data_config.get('num_classes', None),
         selected_classes=data_config.get('selected_classes', None),
+        train_val_split_ratio=data_config.get('train_val_split_ratio', 0.8),
     )
-    
-    # Get validation dataset
-    _, val_dataset = dataset_creator.create_datasets()
-    
+
+    # Get test dataset
+    _, _, test_dataset = dataset_creator.create_datasets()
+
     # Get dataset size
     hf_dataset = dataset_creator.load_hf_dataset()
-    
+
     if dataset_creator.selected_classes is not None:
-        val_info = dataset_creator.filter_dataset_by_classes(
-            hf_dataset['valid'],
+        test_info = dataset_creator.filter_dataset_by_classes(
+            hf_dataset['valid'],  # Test set comes from HF 'valid'
             dataset_creator.selected_classes
         )
-        val_size = val_info['total_samples']
+        test_size = test_info['total_samples']
     else:
-        val_size = len(hf_dataset['valid'])
-    
+        test_size = len(hf_dataset['valid'])
+
     dataset_info = {
         'num_classes': dataset_creator.num_classes,
-        'val_size': val_size,
+        'test_size': test_size,
         'batch_size': data_config['batch_size'],
-        'validation_steps': val_size // data_config['batch_size'],
+        'test_steps': test_size // data_config['batch_size'],
     }
-    
-    print(f"✅ Validation dataset prepared")
+
+    print(f"✅ TEST dataset prepared")
     print(f"   Classes: {dataset_info['num_classes']}")
-    print(f"   Samples: {dataset_info['val_size']:,}")
+    print(f"   Samples: {dataset_info['test_size']:,}")
     print(f"   Batch size: {dataset_info['batch_size']}")
-    print(f"   Steps: {dataset_info['validation_steps']}")
-    
-    return val_dataset, dataset_info
+    print(f"   Steps: {dataset_info['test_steps']}")
+
+    return test_dataset, dataset_info
 
 
 # ============================================================================
@@ -201,81 +202,83 @@ def prepare_validation_dataset(config: Dict) -> Tuple[tf.data.Dataset, Dict]:
 
 def evaluate_model(
     model: keras.Model,
-    val_dataset: tf.data.Dataset,
-    validation_steps: int
+    test_dataset: tf.data.Dataset,
+    test_steps: int
 ) -> Dict:
     """
-    Evaluate model on validation dataset.
-    
+    Evaluate model on TEST dataset (final evaluation).
+
+    NEW: Uses test set which was never seen during training.
+
     Args:
         model: Trained model
-        val_dataset: Validation dataset
-        validation_steps: Number of validation steps
-        
+        test_dataset: Test dataset
+        test_steps: Number of test steps
+
     Returns:
         Dictionary of evaluation metrics
     """
     print("\n" + "="*80)
-    print("EVALUATING MODEL")
+    print("EVALUATING MODEL ON TEST SET")
     print("="*80 + "\n")
-    
+
     # Standard evaluation
-    print("Computing validation metrics...")
-    results = model.evaluate(val_dataset, steps=validation_steps, verbose=1)
-    
+    print("Computing test metrics...")
+    results = model.evaluate(test_dataset, steps=test_steps, verbose=1)
+
     metrics = {
-        'val_loss': float(results[0]),
-        'val_accuracy': float(results[1]),
-        'val_top5_accuracy': float(results[2]),
+        'test_loss': float(results[0]),
+        'test_accuracy': float(results[1]),
+        'test_top5_accuracy': float(results[2]),
     }
-    
-    print(f"\n📊 Validation Results:")
-    print(f"   Loss: {metrics['val_loss']:.4f}")
-    print(f"   Top-1 Accuracy: {metrics['val_accuracy']*100:.2f}%")
-    print(f"   Top-5 Accuracy: {metrics['val_top5_accuracy']*100:.2f}%")
-    
+
+    print(f"\n📊 Test Results (Final Evaluation):")
+    print(f"   Loss: {metrics['test_loss']:.4f}")
+    print(f"   Top-1 Accuracy: {metrics['test_accuracy']*100:.2f}%")
+    print(f"   Top-5 Accuracy: {metrics['test_top5_accuracy']*100:.2f}%")
+
     return metrics
 
 
 def get_predictions_and_labels(
     model: keras.Model,
-    val_dataset: tf.data.Dataset,
-    validation_steps: int,
+    test_dataset: tf.data.Dataset,
+    test_steps: int,
     num_classes: int
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Get predictions and true labels for detailed analysis.
-    
+
     Args:
         model: Trained model
-        val_dataset: Validation dataset
-        validation_steps: Number of validation steps
+        test_dataset: Test dataset
+        test_steps: Number of test steps
         num_classes: Number of classes
-        
+
     Returns:
         Tuple of (predictions, true_labels, prediction_probabilities)
     """
     print("\nGenerating predictions for analysis...")
-    
+
     all_predictions = []
     all_labels = []
     all_probs = []
-    
-    for step, (images, labels) in enumerate(val_dataset.take(validation_steps)):
+
+    for step, (images, labels) in enumerate(test_dataset.take(test_steps)):
         if step % 50 == 0:
-            print(f"  Progress: {step}/{validation_steps} batches", end='\r')
-        
+            print(f"  Progress: {step}/{test_steps} batches", end='\r')
+
         # Get predictions
         probs = model.predict(images, verbose=0)
         preds = np.argmax(probs, axis=1)
-        
+
         all_predictions.extend(preds)
         all_labels.extend(labels.numpy())
         all_probs.extend(probs)
-    
-    print(f"  Progress: {validation_steps}/{validation_steps} batches")
+
+    print(f"  Progress: {test_steps}/{test_steps} batches")
     print(f"✅ Generated {len(all_predictions):,} predictions")
-    
+
     return (
         np.array(all_predictions),
         np.array(all_labels),
@@ -334,26 +337,26 @@ def compute_per_class_accuracy(
 
 def measure_inference_time(
     model: keras.Model,
-    val_dataset: tf.data.Dataset,
+    test_dataset: tf.data.Dataset,
     num_warmup: int = 10,
     num_runs: int = 100
 ) -> Dict:
     """
     Measure inference time.
-    
+
     Args:
         model: Trained model
-        val_dataset: Validation dataset
+        test_dataset: Test dataset
         num_warmup: Number of warmup runs
         num_runs: Number of timed runs
-        
+
     Returns:
         Dictionary with timing metrics
     """
     print("\nMeasuring inference time...")
-    
+
     # Get a single batch
-    sample_batch = next(iter(val_dataset.take(1)))
+    sample_batch = next(iter(test_dataset.take(1)))
     images, _ = sample_batch
     
     # Warmup
@@ -475,7 +478,7 @@ def plot_per_class_accuracy(
 
 def generate_evaluation_report(
     model: keras.Model,
-    val_dataset: tf.data.Dataset,
+    test_dataset: tf.data.Dataset,
     config: Dict,
     dataset_info: Dict,
     save_dir: Path
@@ -485,37 +488,37 @@ def generate_evaluation_report(
     
     Args:
         model: Trained model
-        val_dataset: Validation dataset
+        test_dataset: Test dataset
         config: Experiment configuration
         dataset_info: Dataset information
         save_dir: Directory to save report
-        
+
     Returns:
         Dictionary with all evaluation metrics
     """
     print("\n" + "="*80)
-    print("GENERATING COMPREHENSIVE EVALUATION REPORT")
+    print("GENERATING COMPREHENSIVE EVALUATION REPORT (TEST SET)")
     print("="*80)
     
     # Create evaluation subdirectory
     eval_dir = save_dir / 'evaluation'
     eval_dir.mkdir(parents=True, exist_ok=True)
-    
+
     # 1. Basic evaluation metrics
-    metrics = evaluate_model(model, val_dataset, dataset_info['validation_steps'])
-    
+    metrics = evaluate_model(model, test_dataset, dataset_info['test_steps'])
+
     # 2. Get predictions
     predictions, true_labels, probs = get_predictions_and_labels(
-        model, val_dataset, dataset_info['validation_steps'], dataset_info['num_classes']
+        model, test_dataset, dataset_info['test_steps'], dataset_info['num_classes']
     )
-    
+
     # 3. Per-class analysis
     per_class_metrics = compute_per_class_accuracy(
         predictions, true_labels, dataset_info['num_classes']
     )
-    
+
     # 4. Inference timing
-    timing_metrics = measure_inference_time(model, val_dataset)
+    timing_metrics = measure_inference_time(model, test_dataset)
     
     # 5. Generate visualizations
     print("\nGenerating visualizations...")
@@ -547,7 +550,7 @@ def generate_evaluation_report(
             'parameters': int(model.count_params()),
         },
         'dataset': {
-            'val_size': dataset_info['val_size'],
+            'test_size': dataset_info['test_size'],
             'num_classes': dataset_info['num_classes'],
         },
         'metrics': {
@@ -586,12 +589,13 @@ def generate_evaluation_report(
         f.write(f"Parameters: {full_report['model']['parameters']:,}\n")
         f.write(f"Classes: {full_report['model']['num_classes']}\n\n")
         
-        f.write("VALIDATION METRICS\n")
+        f.write("TEST METRICS (Final Evaluation)\n")
         f.write("-"*80 + "\n")
-        f.write(f"Samples evaluated: {full_report['dataset']['val_size']:,}\n")
-        f.write(f"Top-1 Accuracy: {full_report['metrics']['accuracy']['val_accuracy']*100:.2f}%\n")
-        f.write(f"Top-5 Accuracy: {full_report['metrics']['accuracy']['val_top5_accuracy']*100:.2f}%\n")
-        f.write(f"Loss: {full_report['metrics']['accuracy']['val_loss']:.4f}\n\n")
+        f.write(f"NOTE: {full_report['dataset']['note']}\n")
+        f.write(f"Samples evaluated: {full_report['dataset']['test_size']:,}\n")
+        f.write(f"Top-1 Accuracy: {full_report['metrics']['accuracy']['test_accuracy']*100:.2f}%\n")
+        f.write(f"Top-5 Accuracy: {full_report['metrics']['accuracy']['test_top5_accuracy']*100:.2f}%\n")
+        f.write(f"Loss: {full_report['metrics']['accuracy']['test_loss']:.4f}\n\n")
         
         f.write("PER-CLASS PERFORMANCE\n")
         f.write("-"*80 + "\n")
@@ -733,26 +737,26 @@ Examples:
 
     # Load model (pass config to handle custom layers)
     model = load_trained_model(str(model_path), config=config)
-    
-    # Prepare validation dataset
-    val_dataset, dataset_info = prepare_validation_dataset(config)
-    
+
+    # Prepare TEST dataset
+    test_dataset, dataset_info = prepare_test_dataset(config)
+
     # Generate evaluation report
     report = generate_evaluation_report(
         model=model,
-        val_dataset=val_dataset,
+        test_dataset=test_dataset,
         config=config,
         dataset_info=dataset_info,
         save_dir=output_dir
     )
-    
+
     # Print summary
     print("\n" + "="*80)
-    print("🎉 EVALUATION COMPLETE!")
+    print("🎉 FINAL EVALUATION COMPLETE!")
     print("="*80)
-    print(f"\n📊 Summary:")
-    print(f"   Top-1 Accuracy: {report['metrics']['accuracy']['val_accuracy']*100:.2f}%")
-    print(f"   Top-5 Accuracy: {report['metrics']['accuracy']['val_top5_accuracy']*100:.2f}%")
+    print(f"\n📊 Test Set Results:")
+    print(f"   Top-1 Accuracy: {report['metrics']['accuracy']['test_accuracy']*100:.2f}%")
+    print(f"   Top-5 Accuracy: {report['metrics']['accuracy']['test_top5_accuracy']*100:.2f}%")
     print(f"   Mean per-class: {report['metrics']['per_class']['mean_accuracy']*100:.2f}%")
     print(f"   Inference time: {report['metrics']['timing']['time_per_image_ms']:.2f} ms/image")
     

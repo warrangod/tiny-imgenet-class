@@ -39,10 +39,11 @@ def evaluate_model(model_name, config_path, checkpoint_path):
         img_size=tuple(config['data']['image_size']),
         num_classes=config['data']['num_classes'],
         augmentation_config=config['data'].get('augmentation', {}),
-        cache=config['data'].get('cache', False)
+        cache=config['data'].get('cache', False),
+        train_val_split_ratio=config['data'].get('train_val_split_ratio', 0.8),
     )
-    
-    train_dataset, val_dataset = dataset_creator.create_datasets()
+
+    train_dataset, val_dataset, test_dataset = dataset_creator.create_datasets()
     
     # Build model
     print(f"Building model: {model_name}...")
@@ -67,20 +68,20 @@ def evaluate_model(model_name, config_path, checkpoint_path):
     params = model.count_params()
     print(f"Model parameters: {params:,}")
     
-    # Evaluate on validation set
-    print("\nEvaluating on validation set...")
-    val_results = model.evaluate(val_dataset, verbose=1, return_dict=True)
-    
-    val_accuracy = val_results['accuracy']
-    val_top5 = val_results['top5_accuracy']
-    
-    print(f"\nValidation Accuracy: {val_accuracy*100:.2f}%")
-    print(f"Validation Top-5: {val_top5*100:.2f}%")
-    
+    # Evaluate on TEST set
+    print("\nEvaluating on TEST set...")
+    test_results = model.evaluate(test_dataset, verbose=1, return_dict=True)
+
+    test_accuracy = test_results['accuracy']
+    test_top5 = test_results['top5_accuracy']
+
+    print(f"\nTest Accuracy: {test_accuracy*100:.2f}%")
+    print(f"Test Top-5: {test_top5*100:.2f}%")
+
     # Measure inference time
     print("\nMeasuring inference time...")
     # Create a single batch for timing
-    sample_batch = next(iter(val_dataset.take(1)))
+    sample_batch = next(iter(test_dataset.take(1)))
     images = sample_batch[0]
     
     # Warmup
@@ -100,8 +101,8 @@ def evaluate_model(model_name, config_path, checkpoint_path):
     return {
         'model_name': model_name,
         'parameters': int(params),
-        'val_accuracy': float(val_accuracy),
-        'val_top5': float(val_top5),
+        'test_accuracy': float(test_accuracy),  # Changed from val_accuracy
+        'test_top5': float(test_top5),  # Changed from val_top5
         'inference_time_ms': float(avg_inference_time)
     }
 
@@ -146,10 +147,13 @@ def update_comparison_report(results_list):
             'training_epochs': config['training']['epochs'],
             'training_time_hours': None,  # We don't have this from checkpoint
             'final_train_accuracy': None,
-            'final_val_accuracy': new_res['val_accuracy'],
-            'best_val_accuracy': new_res['val_accuracy'],  # Assume checkpoint is best
+            'final_val_accuracy': None,
+            'best_val_accuracy': None,
             'final_train_top5': None,
-            'final_val_top5': new_res['val_top5'],
+            'final_val_top5': None,
+            # NEW: Test set metrics (final evaluation on unseen data)
+            'test_accuracy': new_res['test_accuracy'],
+            'test_top5': new_res['test_top5'],
             'inference_time_ms': new_res['inference_time_ms'],
             'expected_results': config.get('expected_results', {})
         }
@@ -161,24 +165,24 @@ def update_comparison_report(results_list):
     
     print(f"\n✅ Updated {results_file}")
     
-    # Generate comparison report
+    # Generate comparison report with TEST accuracy
     report_file = Path('/app/experiments/logs/comparison_report.txt')
     report_file.parent.mkdir(parents=True, exist_ok=True)
     with open(report_file, 'w') as f:
         f.write("EXPERIMENT COMPARISON REPORT\n")
         f.write("="*80 + "\n\n")
-        f.write(f"{'Model':<20} {'Params (M)':<12} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12} {'Train (hrs)':<12}\n")
+        f.write(f"{'Model':<20} {'Params (M)':<12} {'Test Acc':<10} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12}\n")
         f.write("-"*80 + "\n")
-        
-        for result in sorted(all_results, key=lambda x: x['model_name']):
+
+        for result in sorted(all_results, key=lambda x: x.get('test_accuracy', x.get('best_val_accuracy', 0)), reverse=True):
             model = result['model_name']
             params = result['parameters'] / 1e6
-            val_acc = result['best_val_accuracy'] * 100
-            top5 = result['final_val_top5'] * 100 if result['final_val_top5'] else 0
+            test_acc = result.get('test_accuracy', 0) * 100
+            val_acc = result.get('best_val_accuracy', 0) * 100
+            top5 = result.get('test_top5', result.get('final_val_top5', 0)) * 100
             infer = result['inference_time_ms']
-            train_hrs = result['training_time_hours'] if result['training_time_hours'] else 0
-            
-            f.write(f"{model:<20} {params:<12.2f} {val_acc:<10.2f} {top5:<10.2f} {infer:<12.2f} {train_hrs:<12.2f}\n")
+
+            f.write(f"{model:<20} {params:<12.2f} {test_acc:<10.2f} {val_acc:<10.2f} {top5:<10.2f} {infer:<12.2f}\n")
     
     print(f"✅ Updated {report_file}\n")
     

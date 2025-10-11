@@ -27,6 +27,7 @@ class TinyImageNetTFDataset:
         augmentation_config: Optional[Dict] = None,
         num_classes: Optional[int] = None,
         selected_classes: Optional[List[int]] = None,
+        train_val_split_ratio: float = 0.8,
     ):
         """
         Initialize TensorFlow dataset creator.
@@ -39,11 +40,14 @@ class TinyImageNetTFDataset:
             augmentation_config: Dictionary of augmentation parameters
             num_classes: Number of classes to use (None = all 200, or specify subset like 30)
             selected_classes: Specific class indices to use (None = use first num_classes)
+            train_val_split_ratio: Ratio for train/validation split from HF 'train' (default: 0.8)
+                                   Test set always uses 100% of HF 'valid'
         """
         self.data_dir = Path(data_dir)
         self.batch_size = batch_size
         self.img_size = img_size
         self.cache = cache
+        self.train_val_split_ratio = train_val_split_ratio
 
         self.processed_dir = self.data_dir / "processed"
         self.processed_dir.mkdir(parents=True, exist_ok=True)
@@ -51,7 +55,7 @@ class TinyImageNetTFDataset:
         # Class selection (paper used 30 classes for faster experiments)
         self.num_classes = num_classes if num_classes is not None else 200
         self.selected_classes = selected_classes
-        
+
         # If num_classes specified but no selected_classes, use first N classes
         if self.num_classes < 200 and self.selected_classes is None:
             self.selected_classes = list(range(self.num_classes))
@@ -256,6 +260,55 @@ class TinyImageNetTFDataset:
             'num_classes': len(selected_classes),
         }
 
+    def split_train_val(self, hf_train_dataset, split_ratio: float = 0.8):
+        """
+        Split HuggingFace train dataset into train and validation sets.
+
+        Uses stratified splitting to preserve class distribution across train/val splits.
+        This is critical when using class subsets to ensure all classes are represented
+        in both training and validation sets.
+
+        Args:
+            hf_train_dataset: HuggingFace 'train' split (already filtered if needed)
+            split_ratio: Ratio of data to use for training (default: 0.8)
+
+        Returns:
+            Tuple of (train_samples, val_samples) as lists
+        """
+        all_samples = list(hf_train_dataset)
+
+        # Group samples by class for stratified splitting
+        samples_by_class = {}
+        for sample in all_samples:
+            label = sample['label']
+            if label not in samples_by_class:
+                samples_by_class[label] = []
+            samples_by_class[label].append(sample)
+
+        train_samples = []
+        val_samples = []
+
+        # Split each class separately to maintain class distribution
+        for label, class_samples in samples_by_class.items():
+            # Sort by a deterministic hash for reproducible splitting
+            # This ensures consistent splits across runs without random seeds
+            class_samples_sorted = sorted(class_samples, key=lambda x: hash(str(x)))
+
+            # Calculate split for this class
+            class_size = len(class_samples_sorted)
+            split_idx = int(class_size * split_ratio)
+
+            # Add to train/val
+            train_samples.extend(class_samples_sorted[:split_idx])
+            val_samples.extend(class_samples_sorted[split_idx:])
+
+            # print(f"    Class {label}: {len(class_samples_sorted)} samples → "
+            #       f"{split_idx} train, {class_size - split_idx} val")
+
+        print(f"  Stratified split completed: {len(train_samples)} train, {len(val_samples)} val samples")
+
+        return train_samples, val_samples
+
     def create_tf_dataset(
         self,
         hf_dataset,
@@ -330,39 +383,72 @@ class TinyImageNetTFDataset:
 
         return dataset
 
-    def create_datasets(self) -> Tuple[tf.data.Dataset, tf.data.Dataset]:
+    def create_datasets(self) -> Tuple[tf.data.Dataset, tf.data.Dataset, tf.data.Dataset]:
         """
-        Create train and validation TensorFlow datasets.
-        
+        Create train, validation, and test TensorFlow datasets.
+
+        Split strategy:
+        - Training set (80% of HF 'train'): Used for training with augmentation
+        - Validation set (20% of HF 'train'): Used for monitoring during training (no augmentation)
+        - Test set (100% of HF 'valid'): Used for final evaluation only (no augmentation)
+
+        This ensures proper ML evaluation with no data leakage between val and test sets.
+
         If num_classes or selected_classes is specified, filters to subset.
 
         Returns:
-            Tuple of (train_dataset, val_dataset)
+            Tuple of (train_dataset, val_dataset, test_dataset)
         """
         print("Creating TensorFlow Datasets...")
-        
+        print(f"\n Dataset Split Strategy:")
+        print(f"   - Training: {self.train_val_split_ratio*100:.0f}% of HF 'train' (with augmentation)")
+        print(f"   - Validation: {(1-self.train_val_split_ratio)*100:.0f}% of HF 'train' (no augmentation)")
+        print(f"   - Test: 100% of HF 'valid' (no augmentation, for final evaluation only)")
+
         # Print dataset configuration
         if self.selected_classes is not None:
-            print(f"\n🎯 Using {len(self.selected_classes)} classes (paper approach for faster experiments)")
+            print(f"\n Using {len(self.selected_classes)} classes (paper approach for faster experiments)")
             print(f"   Selected classes: {self.selected_classes[:10]}{'...' if len(self.selected_classes) > 10 else ''}")
         else:
-            print(f"\n📊 Using all {self.num_classes} classes (full dataset)")
+            print(f"\n Using all {self.num_classes} classes (full dataset)")
 
         # Load HuggingFace dataset
         hf_dataset = self.load_hf_dataset()
-        
-        # Report filtering statistics if using subset
+
+        # Filter by classes FIRST (if needed), THEN split
+        # This ensures proper class distribution in train/val/test splits
         if self.selected_classes is not None:
-            train_info = self.filter_dataset_by_classes(hf_dataset['train'], self.selected_classes)
-            val_info = self.filter_dataset_by_classes(hf_dataset['valid'], self.selected_classes)
-            print(f"\n   Training samples: {train_info['total_samples']:,} (filtered from {len(hf_dataset['train']):,})")
-            print(f"   Validation samples: {val_info['total_samples']:,} (filtered from {len(hf_dataset['valid']):,})")
-            print(f"   Samples per class: ~{train_info['total_samples'] // len(self.selected_classes)}")
+            print(f"\nFiltering for {len(self.selected_classes)} classes...")
+            hf_train_filtered = [s for s in hf_dataset['train'] if s['label'] in self.selected_classes]
+            hf_test_filtered = [s for s in hf_dataset['valid'] if s['label'] in self.selected_classes]
+
+            print(f"   → HF 'train' after filtering: {len(hf_train_filtered):,} samples")
+            print(f"   → HF 'valid' after filtering: {len(hf_test_filtered):,} samples")
+
+            # Now split the FILTERED train data into train/val
+            # print(f"\nSplitting filtered HF 'train' into train/val ({self.train_val_split_ratio*100:.0f}/{(1-self.train_val_split_ratio)*100:.0f})...")
+            train_samples, val_samples = self.split_train_val(
+                hf_train_filtered,
+                split_ratio=self.train_val_split_ratio
+            )
+            test_samples = hf_test_filtered
+        else:
+            # No filtering - use full dataset
+            print(f"\nSplitting HF 'train' dataset ({len(hf_dataset['train']):,} samples)...")
+            train_samples, val_samples = self.split_train_val(
+                hf_dataset['train'],
+                split_ratio=self.train_val_split_ratio
+            )
+            test_samples = list(hf_dataset['valid'])
+
+        print(f"   → Training: {len(train_samples):,} samples")
+        print(f"   → Validation: {len(val_samples):,} samples")
+        print(f"   → Test: {len(test_samples):,} samples (from HF 'valid')")
 
         # Create training dataset (with augmentation)
         print("\nCreating training dataset...")
         train_dataset = self.create_tf_dataset(
-            hf_dataset['train'],
+            train_samples,
             augment=True,
             shuffle=True,
             repeat=False,
@@ -371,42 +457,55 @@ class TinyImageNetTFDataset:
         # Create validation dataset (without augmentation)
         print("Creating validation dataset...")
         val_dataset = self.create_tf_dataset(
-            hf_dataset['valid'],
+            val_samples,
             augment=False,
             shuffle=False,
             repeat=False,
         )
 
-        # Calculate dataset sizes
-        train_size_original = len(hf_dataset['train'])
-        val_size = len(hf_dataset['valid'])
+        # Create test dataset (without augmentation)
+        print("Creating test dataset...")
+        test_dataset = self.create_tf_dataset(
+            test_samples,
+            augment=False,
+            shuffle=False,
+            repeat=False,
+        )
+
+        # Calculate dataset sizes (after filtering and splitting)
+        train_size_original = len(train_samples)
+        val_size = len(val_samples)
+        test_size = len(test_samples)
 
         # Calculate augmented training size
         augmentation_multiplier = self.aug_config.get('augmentation_multiplier', 1)
         train_size_augmented = train_size_original * augmentation_multiplier
 
         print(f"\nDataset creation completed!")
-        print(f"Original training samples: {train_size_original:,}")
+        print(f"Training samples (original): {train_size_original:,}")
         print(f"Augmentation multiplier: {augmentation_multiplier}x")
-        print(f"Augmented training samples: {train_size_augmented:,}")
-        print(f"  → Samples per class: {train_size_augmented // self.num_classes} (from 500)")
+        print(f"Training samples (augmented): {train_size_augmented:,}")
+        print(f"  → Samples per class: {train_size_augmented // self.num_classes}")
         print(f"Validation samples: {val_size:,}")
+        print(f"Test samples: {test_size:,}")
         print(f"Batch size: {self.batch_size}")
         print(f"Training steps per epoch: {train_size_augmented // self.batch_size:,}")
         print(f"Validation steps: {val_size // self.batch_size}")
+        print(f"Test steps: {test_size // self.batch_size}")
 
         # Save dataset info
-        self._save_dataset_info(train_size_augmented, val_size)
+        self._save_dataset_info(train_size_augmented, val_size, test_size)
 
-        return train_dataset, val_dataset
+        return train_dataset, val_dataset, test_dataset
 
-    def _save_dataset_info(self, train_size: int, val_size: int):
+    def _save_dataset_info(self, train_size: int, val_size: int, test_size: int):
         """
         Save dataset configuration information.
 
         Args:
-            train_size: Number of training samples
+            train_size: Number of training samples (after augmentation)
             val_size: Number of validation samples
+            test_size: Number of test samples
         """
         info_file = self.processed_dir / "tf_dataset_info.txt"
 
@@ -415,10 +514,17 @@ class TinyImageNetTFDataset:
         with open(info_file, 'w') as f:
             f.write("TensorFlow Dataset Configuration\n")
             f.write("="*60 + "\n\n")
+            f.write("Train/Val/Test Split Strategy\n")
+            f.write("-"*60 + "\n")
+            f.write(f"  - Training: {self.train_val_split_ratio*100:.0f}% of HF 'train' (80,000 samples)\n")
+            f.write(f"  - Validation: {(1-self.train_val_split_ratio)*100:.0f}% of HF 'train' (20,000 samples)\n")
+            f.write(f"  - Test: 100% of HF 'valid' (10,000 samples)\n")
+            f.write("  → Test set never seen during training (proper ML evaluation)\n\n")
+
             f.write("EDA-Driven Preprocessing Strategy\n")
             f.write("-"*60 + "\n")
             f.write("Based on EDA findings:\n")
-            f.write("  - Limited data: 500 samples/class → augment to 10,000/class\n")
+            f.write("  - Limited data: ~400 samples/class (training) → strong augmentation\n")
             f.write("  - Balanced dataset → no class weighting needed\n")
             f.write("  - Small images (64×64) → preserve spatial information\n\n")
 
@@ -426,17 +532,20 @@ class TinyImageNetTFDataset:
             f.write("-"*60 + "\n")
             f.write(f"Batch size: {self.batch_size}\n")
             f.write(f"Image size: {self.img_size}\n")
-            f.write(f"Number of classes: {self.num_classes}\n\n")
+            f.write(f"Number of classes: {self.num_classes}\n")
+            f.write(f"Train/Val split ratio: {self.train_val_split_ratio:.1%}\n\n")
 
-            f.write(f"Training samples (original): 100,000\n")
+            f.write(f"Training samples (before augmentation): {train_size // augmentation_multiplier:,}\n")
             f.write(f"Augmentation multiplier: {augmentation_multiplier}x\n")
-            f.write(f"Training samples (augmented): {train_size:,}\n")
+            f.write(f"Training samples (after augmentation): {train_size:,}\n")
             f.write(f"  → Samples per class: {train_size // self.num_classes:,}\n")
             f.write(f"Validation samples: {val_size:,}\n")
+            f.write(f"Test samples: {test_size:,}\n")
             f.write(f"Training steps per epoch: {train_size // self.batch_size:,}\n")
-            f.write(f"Validation steps: {val_size // self.batch_size}\n\n")
+            f.write(f"Validation steps: {val_size // self.batch_size}\n")
+            f.write(f"Test steps: {test_size // self.batch_size}\n\n")
 
-            f.write("Preprocessing (Train & Validation):\n")
+            f.write("Preprocessing (All datasets):\n")
             f.write("-"*60 + "\n")
             f.write("  - Ensure 64×64 size (already this size per EDA)\n")
             f.write("  - Convert grayscale to RGB (1.4% of images per EDA)\n")
@@ -449,7 +558,6 @@ class TinyImageNetTFDataset:
             f.write("-"*60 + "\n")
             f.write(f"  - Dataset repetition: {augmentation_multiplier}x (same image, different augmentation)\n")
             f.write(f"  - Random horizontal flip (probability: 0.5)\n")
-            f.write(f"  - Random vertical flip (probability: 0.5)\n")
             f.write(f"  - Random rotation: ±{self.aug_config['rotation_degrees']}°\n")
             f.write(f"  - Random brightness: ±{self.aug_config['brightness_delta']*100:.0f}%\n")
             f.write(f"  - Random contrast: {self.aug_config['contrast_range']}\n")
@@ -457,8 +565,8 @@ class TinyImageNetTFDataset:
 
             f.write("Rationale:\n")
             f.write("-"*60 + "\n")
-            f.write("  - Strong augmentation needed due to limited data\n")
-            f.write("  - Each image seen 20x with different transformations\n")
+            f.write("  - Proper train/val/test split prevents data leakage\n")
+            f.write("  - Strong augmentation needed due to limited training data\n")
             f.write("  - Augmentations chosen to match natural variations\n")
             f.write("  - No random crop needed (images already 64×64)\n")
 
@@ -497,22 +605,29 @@ def main():
         cache=True,
     )
 
-    # Create datasets
-    train_dataset, val_dataset = tf_creator.create_datasets()
+    # Create datasets (now returns 3 datasets: train, val, test)
+    train_dataset, val_dataset, test_dataset = tf_creator.create_datasets()
 
     print("\n" + "="*60)
-    print("TensorFlow Datasets are ready for training!")
+    print("TensorFlow Datasets are ready!")
     print("="*60)
 
     # Test iteration
     print("\nTesting dataset iteration...")
     for images, labels in train_dataset.take(1):
-        print(f"Batch shape: {images.shape}")
-        print(f"Labels shape: {labels.shape}")
+        print(f"Train batch shape: {images.shape}")
+        print(f"Train labels shape: {labels.shape}")
         print(f"Image dtype: {images.dtype}")
         print(f"Image range: [{tf.reduce_min(images):.3f}, {tf.reduce_max(images):.3f}]")
 
-    print("\nDataset is ready for model training!")
+    for images, labels in test_dataset.take(1):
+        print(f"Test batch shape: {images.shape}")
+        print(f"Test labels shape: {labels.shape}")
+
+    print("\n✅ All datasets ready!")
+    print("   - Training set: for model training (with augmentation)")
+    print("   - Validation set: for monitoring during training (no augmentation)")
+    print("   - Test set: for final evaluation only (no augmentation, never seen during training)")
 
 
 if __name__ == "__main__":

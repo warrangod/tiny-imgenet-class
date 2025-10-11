@@ -63,40 +63,56 @@ def train_experiment(config: Dict) -> Dict:
         augmentation_config=config['data'].get('augmentation', {}),
         num_classes=config['data'].get('num_classes', None),  # Support class subset
         selected_classes=config['data'].get('selected_classes', None),
+        train_val_split_ratio=config['data'].get('train_val_split_ratio', 0.8),
     )
-    
+
     # Create datasets
-    train_dataset, val_dataset = dataset_creator.create_datasets()
+    train_dataset, val_dataset, test_dataset = dataset_creator.create_datasets()
     
     # Get dataset sizes
     hf_dataset = dataset_creator.load_hf_dataset()
     
-    # Calculate actual dataset size (accounting for class filtering)
+    # Calculate actual dataset size
+    train_val_split_ratio = config['data'].get('train_val_split_ratio', 0.8)
+
     if dataset_creator.selected_classes is not None:
-        train_info = dataset_creator.filter_dataset_by_classes(
-            hf_dataset['train'], 
+        # With class filtering
+        hf_train_info = dataset_creator.filter_dataset_by_classes(
+            hf_dataset['train'],
             dataset_creator.selected_classes
         )
-        val_info = dataset_creator.filter_dataset_by_classes(
-            hf_dataset['valid'], 
+        hf_test_info = dataset_creator.filter_dataset_by_classes(
+            hf_dataset['valid'],
             dataset_creator.selected_classes
         )
-        train_size = train_info['total_samples']
-        val_size = val_info['total_samples']
+        hf_train_total = hf_train_info['total_samples']
+        test_size = hf_test_info['total_samples']
+
+        # Split HF 'train' into train/val
+        train_size = int(hf_train_total * train_val_split_ratio)
+        val_size = hf_train_total - train_size
     else:
-        train_size = len(hf_dataset['train'])
-        val_size = len(hf_dataset['valid'])
-    
+        # No class filtering
+        hf_train_total = len(hf_dataset['train'])
+        test_size = len(hf_dataset['valid'])
+
+        # Split HF 'train' into train/val
+        train_size = int(hf_train_total * train_val_split_ratio)
+        val_size = hf_train_total - train_size
+
     steps_per_epoch = train_size // config['data']['batch_size']
     validation_steps = val_size // config['data']['batch_size']
-    
-    print(f"\nDataset info:")
+    test_steps = test_size // config['data']['batch_size']
+
+    print(f"\nDataset info :")
     print(f"  Number of classes: {dataset_creator.num_classes}")
-    print(f"  Training samples: {train_size:,}")
-    print(f"  Validation samples: {val_size:,}")
+    print(f"  Training samples: {train_size:,} ({train_val_split_ratio*100:.0f}% of HF 'train')")
+    print(f"  Validation samples: {val_size:,} ({(1-train_val_split_ratio)*100:.0f}% of HF 'train')")
+    print(f"  Test samples: {test_size:,} (100% of HF 'valid', never seen during training)")
     print(f"  Batch size: {config['data']['batch_size']}")
     print(f"  Steps per epoch: {steps_per_epoch}")
     print(f"  Validation steps: {validation_steps}")
+    print(f"  Test steps: {test_steps}")
     
     # Build model
     print(f"\nBuilding model: {config['model']['name']}...")
@@ -223,15 +239,15 @@ def train_experiment(config: Dict) -> Dict:
     print(f"Training completed in {training_time/3600:.2f} hours")
     print(f"{'='*80}\n")
     
-    # Evaluate model
-    print("Evaluating model on validation set...")
-    val_metrics = model.evaluate(val_dataset, steps=validation_steps, verbose=1)
-    
+    # Evaluate model on TEST set (final evaluation on unseen data)
+    print("Evaluating model on TEST set (never seen during training)...")
+    test_metrics = model.evaluate(test_dataset, steps=test_steps, verbose=1)
+
     # Measure inference time
     print("\nMeasuring inference time...")
     if config['evaluation'].get('measure_inference_time', False):
         # Get a single batch for timing
-        sample_batch = next(iter(val_dataset.take(1)))
+        sample_batch = next(iter(test_dataset.take(1)))
         
         # Warmup
         for _ in range(10):
@@ -259,6 +275,9 @@ def train_experiment(config: Dict) -> Dict:
         'best_val_accuracy': float(max(history.history['val_accuracy'])),
         'final_train_top5': float(history.history['top5_accuracy'][-1]),
         'final_val_top5': float(history.history['val_top5_accuracy'][-1]),
+        'test_accuracy': float(test_metrics[1]),
+        'test_top5_accuracy': float(test_metrics[2]),
+        'test_loss': float(test_metrics[0]),
         'inference_time_ms': avg_inference_time if avg_inference_time else 'N/A',
         'expected_results': config.get('expected_results', {}),
     }
@@ -332,32 +351,33 @@ def generate_comparison_report(results: List[Dict]):
     print("\n" + "="*80)
     print("EXPERIMENT COMPARISON REPORT")
     print("="*80 + "\n")
-    
-    # Sort by validation accuracy
-    sorted_results = sorted(results, key=lambda x: x['best_val_accuracy'], reverse=True)
-    
-    # Print comparison table
-    print(f"{'Model':<20} {'Params (M)':<12} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12} {'Train (hrs)':<12}")
+
+    # Sort by test accuracy (primary metric for model selection)
+    sorted_results = sorted(results, key=lambda x: x.get('test_accuracy', x['best_val_accuracy']), reverse=True)
+
+    # Print comparison table with TEST accuracy
+    print(f"{'Model':<20} {'Params (M)':<12} {'Test Acc':<10} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12}")
     print("-" * 80)
-    
+
     for result in sorted_results:
         model = result['model_name']
         params = result['parameters'] / 1e6
+        test_acc = result.get('test_accuracy', 0) * 100  # Use test accuracy if available
         val_acc = result['best_val_accuracy'] * 100
-        top5 = result['final_val_top5'] * 100
+        top5 = result.get('test_top5_accuracy', result['final_val_top5']) * 100
         infer_time = result['inference_time_ms'] if isinstance(result['inference_time_ms'], str) else f"{result['inference_time_ms']:.2f}"
-        train_time = result['training_time_hours']
-        
-        print(f"{model:<20} {params:<12.2f} {val_acc:<10.2f} {top5:<10.2f} {infer_time:<12} {train_time:<12.2f}")
+
+        print(f"{model:<20} {params:<12.2f} {test_acc:<10.2f} {val_acc:<10.2f} {top5:<10.2f} {infer_time:<12}")
     
     print("\n" + "="*80)
     print("WINNER: Best accuracy-efficiency trade-off")
     print("="*80)
     
-    # Find winner (paper suggests ViT-Small/16)
+    # Find winner (based on TEST accuracy)
     winner = sorted_results[0]
     print(f"\nModel: {winner['model_name']}")
-    print(f"Accuracy: {winner['best_val_accuracy']*100:.2f}%")
+    print(f"Test Accuracy: {winner.get('test_accuracy', 0)*100:.2f}% (unseen data)")
+    print(f"Best Val Accuracy: {winner['best_val_accuracy']*100:.2f}%")
     print(f"Parameters: {winner['parameters']/1e6:.2f}M")
     if winner['inference_time_ms'] != 'N/A':
         print(f"Inference time: {winner['inference_time_ms']:.2f}ms")
@@ -369,18 +389,18 @@ def generate_comparison_report(results: List[Dict]):
     with open(report_file, 'w') as f:
         f.write("EXPERIMENT COMPARISON REPORT\n")
         f.write("="*80 + "\n\n")
-        f.write(f"{'Model':<20} {'Params (M)':<12} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12} {'Train (hrs)':<12}\n")
+        f.write(f"{'Model':<20} {'Params (M)':<12} {'Test Acc':<10} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12}\n")
         f.write("-" * 80 + "\n")
-        
+
         for result in sorted_results:
             model = result['model_name']
             params = result['parameters'] / 1e6
+            test_acc = result.get('test_accuracy', 0) * 100
             val_acc = result['best_val_accuracy'] * 100
-            top5 = result['final_val_top5'] * 100
+            top5 = result.get('test_top5_accuracy', result['final_val_top5']) * 100
             infer_time = result['inference_time_ms'] if isinstance(result['inference_time_ms'], str) else f"{result['inference_time_ms']:.2f}"
-            train_time = result['training_time_hours']
-            
-            f.write(f"{model:<20} {params:<12.2f} {val_acc:<10.2f} {top5:<10.2f} {infer_time:<12} {train_time:<12.2f}\n")
+
+            f.write(f"{model:<20} {params:<12.2f} {test_acc:<10.2f} {val_acc:<10.2f} {top5:<10.2f} {infer_time:<12}\n")
     
     print(f"\n✅ Report saved to: {report_file}")
 
