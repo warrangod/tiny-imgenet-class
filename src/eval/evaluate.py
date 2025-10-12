@@ -591,7 +591,10 @@ def generate_evaluation_report(
         
         f.write("TEST METRICS (Final Evaluation)\n")
         f.write("-"*80 + "\n")
-        f.write(f"NOTE: {full_report['dataset']['note']}\n")
+
+        # Add note if it exists (graceful handling)
+        if 'note' in full_report['dataset']:
+            f.write(f"NOTE: {full_report['dataset']['note']}\n")
         f.write(f"Samples evaluated: {full_report['dataset']['test_size']:,}\n")
         f.write(f"Top-1 Accuracy: {full_report['metrics']['accuracy']['test_accuracy']*100:.2f}%\n")
         f.write(f"Top-5 Accuracy: {full_report['metrics']['accuracy']['test_top5_accuracy']*100:.2f}%\n")

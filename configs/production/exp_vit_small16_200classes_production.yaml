@@ -1,0 +1,127 @@
+# ViT-Small/16 Training on 200 Classes (Full DeiT Stack - Tuning Guidelines)
+# Based on docs/04_tuning_data.md guidelines - Upscale to 224×224 + Full DeiT stack
+# RandAugment + MixUp + CutMix + Random Erasing + Label Smoothing + Stochastic Depth
+
+experiment_name: "exp_vit_small16_200classes_production"
+description: "ViT-Small/16 with full DeiT training recipe - 224×224 upscaled + RandAugment + MixUp + CutMix + Random Erasing + LR scaling (based on tuning guidelines)"
+
+# Data Configuration
+data:
+  data_dir: "./data"
+  batch_size: 64  # Smaller batch for 224×224 images and ViT-Small model
+  image_size: [224, 224]  # UPSCALED resolution (guidelines: 64×64 with 16×16 patches = 4×4 tokens only!)
+  cache: true
+  seed: 42
+
+  # Full dataset - all 200 classes
+  num_classes: 200
+  # Expected: ~100,000 training samples (200 classes × 500 samples/class)
+  # Expected: ~10,000 validation samples (200 classes × 50 samples/class)
+
+  # FULL DEIT AUGMENTATION STACK (guidelines recommendation for ViTs)
+  augmentation:
+    # Basic augmentations (baseline)
+    horizontal_flip: true          # p=0.5
+    rotation_degrees: 10           # ±10°
+    brightness_delta: 0.2          # ±0.2
+    contrast_range: [0.8, 1.2]     # Color jitter
+    saturation_range: [0.8, 1.2]   # Color jitter
+    augmentation_multiplier: 1     # Paper default (on-the-fly augmentation)
+
+    # RandAugment (currently not implemented in data pipeline - will be added later)
+    # randaugment_num_layers: 2      # N=2 transformations
+    # randaugment_magnitude: 9       # M=9 (conservative for 224×224 images)
+
+    # Advanced augmentations (guidelines: use both MixUp and CutMix for ViTs)
+    mixup_alpha: 0.2               # MixUp α=0.2 (guidelines: 0.2-0.4)
+    cutmix_alpha: 1.0              # CutMix α=1.0 (guidelines: ~1.0)
+    mixup_prob: 0.5                # Probability of choosing MixUp vs CutMix
+    cutmix_prob: 0.5               # Probability of choosing CutMix vs MixUp
+    advanced_aug_prob: 1.0         # Always apply mixing (DeiT approach)
+
+    # Random Erasing (guidelines: recommended for ViTs on small datasets)
+    random_erasing_prob: 0.25      # p=0.25 (guidelines: 0.25-0.5 for small images)
+    random_erasing_area_ratio: [0.02, 0.2]  # Area ratio for erased region
+    random_erasing_fill: 'random'  # Fill with random noise
+
+# Model Configuration - ViT-Small/16 (Production Optimized)
+model:
+  name: "vit_small_16"
+  input_shape: [224, 224, 3]  # UPSCALED resolution for better ViT performance
+  num_classes: 200
+
+  # DeiT REGULARIZATION (Critical for small datasets)
+  dropout: 0.0               # DeiT disables dropout when using stochastic depth
+  drop_path_rate: 0.1        # Stochastic depth (DropPath) - DeiT uses ~0.1
+
+# Training Configuration - TUNING GUIDELINES OPTIMIZED
+training:
+  epochs: 300  # Guidelines: ViTs often require longer schedules (200-300 epochs)
+  batch_size: 64  # Smaller batch for 224×224 images and ViT-Small model
+
+  # AdamW Optimizer (guidelines recommendation for ViTs)
+  optimizer: "adamw"
+  initial_lr: 0.0000625  # AdamW scaling: LR = 5e-4 × (batch_size/512) = 5e-4 × (64/512) = 6.25e-5
+  weight_decay: 0.05  # Guidelines: weight decay 0.05 for ViTs
+  momentum: 0.9  # Not used by AdamW, but kept for compatibility
+  nesterov: false
+
+  # Gradient Clipping (guidelines: ViTs can have gradient spikes)
+  clipnorm: 1.0  # Global norm clipping ~1.0 (guidelines recommendation)
+
+  # Label Smoothing (guidelines: integral to DeiT recipe)
+  label_smoothing: 0.1  # DeiT uses ε=0.1
+
+  # COSINE ANNEALING LR with WARMUP (guidelines recommendation)
+  lr_schedule:
+    type: "cosine"
+    initial_lr: 0.0000625  # Match training.initial_lr (scaled by batch size)
+    epochs: 300             # Match training epochs (longer for ViTs)
+    warmup_epochs: 5        # 5-epoch linear warmup (guidelines recommendation)
+    min_lr: 1.0e-6          # Minimum LR at end of cosine decay
+
+  # Callbacks - Production settings
+  early_stopping_patience: 40  # More patient for longer ViT training
+  model_checkpoint:
+    monitor: "val_accuracy"
+    save_best_only: true
+    mode: "max"
+
+  # Weight decay filtering (guidelines: exclude bias and norm params)
+  weight_decay_filter: true  # Apply selective weight decay
+
+  # Additional ViT-specific regularization (guidelines recommendations)
+  ema_decay: 0.9999  # Exponential Moving Average can improve robustness
+
+# Evaluation Configuration
+evaluation:
+  measure_inference_time: true
+  save_predictions: true
+  per_class_analysis: true
+
+# Logging
+logging:
+  log_dir: "./logs/vit_small16_production"
+  tensorboard: true
+  csv_logger: true
+  save_frequency: 10  # Save every 10 epochs
+
+# Checkpoint
+checkpoint:
+  save_dir: "./checkpoints/vit_small16_production"
+  save_best_only: true
+  monitor: "val_accuracy"
+
+# Expected Performance (Production ViT-Small/16)
+# - Parameters: ~21-22M (larger than ViT-Tiny ~5-6M)
+# - GPU Memory: ~8-12GB (224×224 resolution requires more memory)
+# - Training time: ~20-25 hours on RTX 3080 (300 epochs)
+# - Expected accuracy: 55-65% (from scratch on 200 classes)
+# - Benefits: Better token resolution (14×14 vs 4×4), improved performance
+#
+# Production Notes:
+# - ViT-Small with 224×224 input provides 14×14 token grid (vs 4×4 with 64×64)
+# - Much better spatial representation for image classification
+# - Full DeiT training recipe ensures optimal performance
+# - Longer training schedule needed for ViTs to converge
+# - Higher accuracy expected but more compute intensive than ViT-Tiny

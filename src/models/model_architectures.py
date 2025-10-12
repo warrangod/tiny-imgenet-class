@@ -1,21 +1,40 @@
 """
 Model Architectures for Tiny ImageNet Classification
 
-This module defines four model architectures using TensorFlow Keras Functional API:
+This module defines multiple model architectures using TensorFlow Keras Functional API:
+
+CNN Models:
 1. Basic CNN - Simple baseline convolutional neural network
-2. ResNet18 - Lighter residual network with basic blocks (from scratch, no pretrained weights)
-3. ResNet50 - Deep residual network with bottleneck blocks (from scratch, no pretrained weights)
-4. Vision Transformer (ViT) - Transformer-based architecture
+
+ResNet Models (from scratch, no pretrained weights):
+2. ResNet18 - Lighter residual network with basic blocks
+3. ResNet34 - Medium residual network with basic blocks
+4. ResNet50 - Deep residual network with bottleneck blocks
+
+Vision Transformer (ViT) Models:
+5. ViT-Tiny/16 - Paper's smallest ViT variant (224×224 input)
+6. ViT-Small/16 - Paper's winner, best accuracy-efficiency trade-off (224×224 input)
+7. ViT-Base/16 - Paper's target reference model (224×224 input)
+8. ViT-Tiny/8 - GPU memory optimized for 64×64 images
+9. ViT-Small/8 - Recommended for Tiny ImageNet, native 64×64 processing
+10. ViT-Base/8 - Most powerful, native 64×64 processing
 
 All models are designed for:
-- Input: 64×64×3 images (Tiny ImageNet)
+- Input: 64×64×3 images (Tiny ImageNet) - ViT-8 variants optimized for native resolution
 - Output: 200 classes
 - Training from scratch (no pretrained weights)
 
 Design decisions based on EDA insights:
-- Small image size (64×64) → limit downsampling
-- Limited data (500/class original) → strong regularization
+- Small image size (64×64) → limit downsampling, use native resolution when possible
+- Limited data (500/class original) → strong regularization with drop_path_rate
 - 200 classes → sufficient model capacity
+- GPU memory optimization → ViT-8 variants for efficient 64×64 processing
+
+ViT-8 Benefits for Tiny ImageNet:
+- More tokens: 64 tokens (8×8 grid) vs 16 tokens (4×4 grid)
+- Better spatial information retention
+- No upscaling required (native 64×64 processing)
+- Improved GPU memory efficiency
 """
 
 from typing import Optional, Tuple
@@ -825,10 +844,12 @@ def build_vision_transformer(
 def build_vit_tiny_16(
     input_shape: Tuple[int, int, int] = (224, 224, 3),
     num_classes: int = 200,
+    dropout: float = 0.1,
+    drop_path_rate: float = 0.0,
 ) -> Model:
     """
     Build ViT-Tiny/16 model (Paper's smallest ViT variant).
-    
+
     Paper Specifications:
     - Parameters: 5.53M
     - Patch size: 16×16
@@ -838,11 +859,13 @@ def build_vit_tiny_16(
     - MLP dim: 768
     - Expected accuracy: ~86%
     - Inference time: ~5ms
-    
+
     Args:
         input_shape: Input image shape (224×224×3)
         num_classes: Number of output classes
-        
+        dropout: Dropout rate (DeiT recommends 0.0 when using drop_path)
+        drop_path_rate: Stochastic depth rate (DeiT uses ~0.1)
+
     Returns:
         Keras Model
     """
@@ -854,17 +877,20 @@ def build_vit_tiny_16(
         num_heads=3,
         num_blocks=12,
         mlp_dim=768,
-        dropout=0.1,
+        dropout=dropout,
+        drop_path_rate=drop_path_rate,
     )
 
 
 def build_vit_small_16(
     input_shape: Tuple[int, int, int] = (224, 224, 3),
     num_classes: int = 200,
+    dropout: float = 0.1,
+    drop_path_rate: float = 0.0,
 ) -> Model:
     """
     Build ViT-Small/16 model (Paper's winner - best accuracy-efficiency trade-off).
-    
+
     Paper Specifications:
     - Parameters: 21.68M
     - Patch size: 16×16
@@ -875,11 +901,13 @@ def build_vit_small_16(
     - Expected accuracy: ~88.73%
     - Inference time: ~5.02ms
     - Winner of paper's study!
-    
+
     Args:
         input_shape: Input image shape (224×224×3)
         num_classes: Number of output classes
-        
+        dropout: Dropout rate (DeiT recommends 0.0 when using drop_path)
+        drop_path_rate: Stochastic depth rate (DeiT uses ~0.1)
+
     Returns:
         Keras Model
     """
@@ -891,17 +919,20 @@ def build_vit_small_16(
         num_heads=6,
         num_blocks=12,
         mlp_dim=1536,
-        dropout=0.1,
+        dropout=dropout,
+        drop_path_rate=drop_path_rate,
     )
 
 
 def build_vit_base_16(
     input_shape: Tuple[int, int, int] = (224, 224, 3),
     num_classes: int = 200,
+    dropout: float = 0.1,
+    drop_path_rate: float = 0.0,
 ) -> Model:
     """
     Build ViT-Base/16 model (Paper's target reference model).
-    
+
     Paper Specifications:
     - Parameters: 85.82M
     - Patch size: 16×16
@@ -912,11 +943,13 @@ def build_vit_base_16(
     - Expected accuracy: Target reference
     - Inference time: ~9.35ms
     - Highest accuracy in paper
-    
+
     Args:
         input_shape: Input image shape (224×224×3)
         num_classes: Number of output classes
-        
+        dropout: Dropout rate (DeiT recommends 0.0 when using drop_path)
+        drop_path_rate: Stochastic depth rate (DeiT uses ~0.1)
+
     Returns:
         Keras Model
     """
@@ -928,7 +961,149 @@ def build_vit_base_16(
         num_heads=12,
         num_blocks=12,
         mlp_dim=3072,
-        dropout=0.1,
+        dropout=dropout,
+        drop_path_rate=drop_path_rate,
+    )
+
+
+def build_vit_tiny_8(
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+    dropout: float = 0.1,
+    drop_path_rate: float = 0.0,
+) -> Model:
+    """
+    Build ViT-Tiny/8 model (GPU memory optimized for 64×64 images).
+
+    Based on vanilla ViT-Tiny with patch_size=8 for better GPU memory efficiency:
+    - Parameters: ~5.53M (similar to ViT-Tiny/16)
+    - Patch size: 8×8 (optimized for 64×64 Tiny ImageNet)
+    - Embed dim: 192 (vanilla ViT-Tiny hyperparameter)
+    - Num heads: 3 (vanilla ViT-Tiny hyperparameter)
+    - Num blocks: 12 (vanilla ViT-Tiny hyperparameter)
+    - MLP dim: 768 (vanilla ViT-Tiny hyperparameter)
+    - Expected accuracy: Similar to ViT-Tiny/16 but better for small images
+    - GPU Memory: ~3-4GB (vs ~6-8GB for ViT-Tiny/16 on 64×64)
+
+    Benefits of patch_size=8 for 64×64 images:
+    - More tokens: 64 tokens (8×8 grid) vs 16 tokens (4×4 grid)
+    - Better spatial information retention
+    - No upscaling required (native 64×64 processing)
+    - Improved performance on small image classification
+
+    Args:
+        input_shape: Input image shape (64×64×3 for Tiny ImageNet)
+        num_classes: Number of output classes
+        dropout: Dropout rate (DeiT recommends 0.0 when using drop_path)
+        drop_path_rate: Stochastic depth rate (DeiT uses ~0.1)
+
+    Returns:
+        Keras Model
+    """
+    return build_vision_transformer(
+        input_shape=input_shape,
+        num_classes=num_classes,
+        patch_size=8,
+        embed_dim=192,  # Vanilla ViT-Tiny hyperparameter
+        num_heads=3,    # Vanilla ViT-Tiny hyperparameter
+        num_blocks=12,  # Vanilla ViT-Tiny hyperparameter
+        mlp_dim=768,    # Vanilla ViT-Tiny hyperparameter
+        dropout=dropout,
+        drop_path_rate=drop_path_rate,
+    )
+
+
+def build_vit_small_8(
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+    dropout: float = 0.1,
+    drop_path_rate: float = 0.0,
+) -> Model:
+    """
+    Build ViT-Small/8 model (GPU memory optimized for 64×64 images).
+
+    Based on vanilla ViT-Small with patch_size=8 for better GPU memory efficiency:
+    - Parameters: ~21.68M (similar to ViT-Small/16)
+    - Patch size: 8×8 (optimized for 64×64 Tiny ImageNet)
+    - Embed dim: 384 (vanilla ViT-Small hyperparameter)
+    - Num heads: 6 (vanilla ViT-Small hyperparameter)
+    - Num blocks: 12 (vanilla ViT-Small hyperparameter)
+    - MLP dim: 1536 (vanilla ViT-Small hyperparameter)
+    - Expected accuracy: Similar to ViT-Small/16 but better for small images
+    - GPU Memory: ~6-8GB (vs ~12-15GB for ViT-Small/16 on 224×224)
+
+    Benefits of patch_size=8 for 64×64 images:
+    - More tokens: 64 tokens (8×8 grid) vs 16 tokens (4×4 grid)
+    - Better spatial information retention
+    - No upscaling required (native 64×64 processing)
+    - Recommended by DeiT paper for small images
+
+    Args:
+        input_shape: Input image shape (64×64×3 for Tiny ImageNet)
+        num_classes: Number of output classes
+        dropout: Dropout rate (DeiT recommends 0.0 when using drop_path)
+        drop_path_rate: Stochastic depth rate (DeiT uses ~0.1)
+
+    Returns:
+        Keras Model
+    """
+    return build_vision_transformer(
+        input_shape=input_shape,
+        num_classes=num_classes,
+        patch_size=8,
+        embed_dim=384,  # Vanilla ViT-Small hyperparameter
+        num_heads=6,    # Vanilla ViT-Small hyperparameter
+        num_blocks=12,  # Vanilla ViT-Small hyperparameter
+        mlp_dim=1536,   # Vanilla ViT-Small hyperparameter
+        dropout=dropout,
+        drop_path_rate=drop_path_rate,
+    )
+
+
+def build_vit_base_8(
+    input_shape: Tuple[int, int, int] = (64, 64, 3),
+    num_classes: int = 200,
+    dropout: float = 0.1,
+    drop_path_rate: float = 0.0,
+) -> Model:
+    """
+    Build ViT-Base/8 model (GPU memory optimized for 64×64 images).
+
+    Based on vanilla ViT-Base with patch_size=8 for better GPU memory efficiency:
+    - Parameters: ~85.82M (similar to ViT-Base/16)
+    - Patch size: 8×8 (optimized for 64×64 Tiny ImageNet)
+    - Embed dim: 768 (vanilla ViT-Base hyperparameter)
+    - Num heads: 12 (vanilla ViT-Base hyperparameter)
+    - Num blocks: 12 (vanilla ViT-Base hyperparameter)
+    - MLP dim: 3072 (vanilla ViT-Base hyperparameter)
+    - Expected accuracy: Similar to ViT-Base/16 but better for small images
+    - GPU Memory: ~10-12GB (vs ~20-25GB for ViT-Base/16 on 224×224)
+
+    Benefits of patch_size=8 for 64×64 images:
+    - More tokens: 64 tokens (8×8 grid) vs 16 tokens (4×4 grid)
+    - Better spatial information retention
+    - No upscaling required (native 64×64 processing)
+    - Best performance for complex 200-class classification
+
+    Args:
+        input_shape: Input image shape (64×64×3 for Tiny ImageNet)
+        num_classes: Number of output classes
+        dropout: Dropout rate (DeiT recommends 0.0 when using drop_path)
+        drop_path_rate: Stochastic depth rate (DeiT uses ~0.1)
+
+    Returns:
+        Keras Model
+    """
+    return build_vision_transformer(
+        input_shape=input_shape,
+        num_classes=num_classes,
+        patch_size=8,
+        embed_dim=768,  # Vanilla ViT-Base hyperparameter
+        num_heads=12,   # Vanilla ViT-Base hyperparameter
+        num_blocks=12,  # Vanilla ViT-Base hyperparameter
+        mlp_dim=3072,   # Vanilla ViT-Base hyperparameter
+        dropout=dropout,
+        drop_path_rate=drop_path_rate,
     )
 
 
@@ -947,28 +1122,42 @@ def get_model(
 
     Args:
         model_name: Name of the model
-        input_shape: Input image shape (224×224 for ViTs, flexible for CNNs)
+        input_shape: Input image shape (224×224 for ViTs, 64×64 for ViT-8 variants, flexible for CNNs)
         num_classes: Number of output classes
         **kwargs: Additional arguments for specific models
-            For ResNet18:
+            For ResNet models:
                 - use_resnet_d: bool (default False) - Use ResNet-D downsampling
                 - zero_init_residual: bool (default False) - Zero-init last BN gamma
                 - dropout_rate: float (default 0.2) - Dropout rate before classifier
+            For ViT models:
+                - dropout: float (default 0.1) - Dropout rate (DeiT recommends 0.0 when using drop_path)
+                - drop_path_rate: float (default 0.0) - Stochastic depth rate (DeiT uses ~0.1)
+                - patch_size, embed_dim, num_heads, num_blocks, mlp_dim: For custom 'vit' model
 
     Returns:
         Keras Model
 
     Raises:
         ValueError: If model_name is not recognized
-        
+
     Available models:
+        CNN models:
         - 'basic_cnn': Simple CNN baseline (~3-5M params)
+
+        ResNet models (from scratch):
         - 'resnet18': ResNet-18 from scratch (~11M params)
         - 'resnet34': ResNet-34 from scratch (~21M params)
         - 'resnet50': ResNet-50 from scratch (~23-25M params)
+
+        ViT models (224×224 input):
         - 'vit' or 'vit_base_16': ViT-Base/16 (~86M params, paper's target)
         - 'vit_small_16': ViT-Small/16 (~22M params, paper's winner!)
         - 'vit_tiny_16': ViT-Tiny/16 (~5.5M params)
+
+        ViT models (64×64 input, GPU memory optimized):
+        - 'vit_base_8': ViT-Base/8 (~86M params, native 64×64 processing)
+        - 'vit_small_8': ViT-Small/8 (~22M params, recommended for Tiny ImageNet)
+        - 'vit_tiny_8': ViT-Tiny/8 (~5.5M params, fastest training)
 
     Examples:
         # Standard ResNet-18
@@ -977,6 +1166,15 @@ def get_model(
         # Paper-optimized ResNet-34
         model = get_model('resnet34', input_shape=(64, 64, 3), num_classes=200,
                          use_resnet_d=True, zero_init_residual=True)
+
+        # ViT-Small/8 with DeiT optimizations for Tiny ImageNet
+        model = get_model('vit_small_8', input_shape=(64, 64, 3), num_classes=200,
+                         dropout=0.0, drop_path_rate=0.1)
+
+        # Custom ViT configuration
+        model = get_model('vit', input_shape=(64, 64, 3), num_classes=200,
+                         patch_size=8, embed_dim=384, num_heads=6, num_blocks=12,
+                         dropout=0.0, drop_path_rate=0.1)
     """
     model_name = model_name.lower()
 
@@ -1024,24 +1222,55 @@ def get_model(
             return build_vit_base_16(
                 input_shape=input_shape,
                 num_classes=num_classes,
+                dropout=kwargs.get('dropout', 0.1),
+                drop_path_rate=kwargs.get('drop_path_rate', 0.0),
             )
 
     elif model_name == 'vit_small_16':
         return build_vit_small_16(
             input_shape=input_shape,
             num_classes=num_classes,
+            dropout=kwargs.get('dropout', 0.1),
+            drop_path_rate=kwargs.get('drop_path_rate', 0.0),
         )
 
     elif model_name == 'vit_tiny_16':
         return build_vit_tiny_16(
             input_shape=input_shape,
             num_classes=num_classes,
+            dropout=kwargs.get('dropout', 0.1),
+            drop_path_rate=kwargs.get('drop_path_rate', 0.0),
+        )
+
+    elif model_name == 'vit_tiny_8':
+        return build_vit_tiny_8(
+            input_shape=input_shape,
+            num_classes=num_classes,
+            dropout=kwargs.get('dropout', 0.1),
+            drop_path_rate=kwargs.get('drop_path_rate', 0.0),
+        )
+
+    elif model_name == 'vit_small_8':
+        return build_vit_small_8(
+            input_shape=input_shape,
+            num_classes=num_classes,
+            dropout=kwargs.get('dropout', 0.1),
+            drop_path_rate=kwargs.get('drop_path_rate', 0.0),
+        )
+
+    elif model_name == 'vit_base_8':
+        return build_vit_base_8(
+            input_shape=input_shape,
+            num_classes=num_classes,
+            dropout=kwargs.get('dropout', 0.1),
+            drop_path_rate=kwargs.get('drop_path_rate', 0.0),
         )
 
     else:
         raise ValueError(
             f"Unknown model: {model_name}. "
-            f"Available: basic_cnn, resnet18, resnet34, resnet50, vit_base_16, vit_small_16, vit_tiny_16"
+            f"Available: basic_cnn, resnet18, resnet34, resnet50, vit_base_16, vit_small_16, vit_tiny_16, "
+            f"vit_base_8, vit_small_8, vit_tiny_8"
         )
 
 

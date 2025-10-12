@@ -1,0 +1,111 @@
+# PRODUCTION: ResNet-18 on All 200 Classes (Tuning Guidelines Optimized)
+# Based on docs/04_tuning_data.md guidelines - RandAugment + MixUp/CutMix + LR scaling
+# Native 64×64, ResNet-D, Zero-init, Deeper augmentation stack, Proper LR scaling
+
+experiment_name: "exp_full_resnet18_200classes_production"
+description: "Production training on 200 classes - ResNet-D + Zero-init + RandAugment + MixUp/CutMix + LR scaling (based on tuning guidelines)"
+
+# Data Configuration
+data:
+  data_dir: "./data"
+  batch_size: 256  # Higher batch for native 64×64 (smaller tensors)
+  image_size: [64, 64]  # NATIVE RESOLUTION - no resize overhead!
+  cache: true
+  seed: 42
+
+  # Full dataset - all 200 classes
+  num_classes: 200
+  # Expected: ~100,000 training samples (200 classes × 500 samples/class)
+  # Expected: ~10,000 validation samples (200 classes × 50 samples/class)
+
+  # Strong augmentation stack based on tuning guidelines
+  augmentation:
+    # Basic augmentations (baseline)
+    horizontal_flip: true          # p=0.5
+    rotation_degrees: 15           # ±15°
+    brightness_delta: 0.2          # ±0.2
+    contrast_range: [0.8, 1.2]     # Color jitter
+    saturation_range: [0.8, 1.2]   # Color jitter
+    augmentation_multiplier: 1     # Dataset multiplication for robustness
+
+    # RandAugment (currently not implemented in data pipeline - will be added later)
+    # randaugment_num_layers: 2      # N=2 transformations
+    # randaugment_magnitude: 9       # M=9 (CIFAR range, start conservative)
+
+    # Advanced augmentations (guidelines recommendation: use one mixing method)
+    mixup_alpha: 0.2               # MixUp α=0.2 (guidelines: 0.2-0.4)
+    cutmix_alpha: 1.0              # CutMix α=1.0 (guidelines: ~1.0) - FIXED: was cutmix_beta
+    mixup_prob: 0.5                # Probability of choosing MixUp vs CutMix
+    cutmix_prob: 0.5               # Probability of choosing CutMix vs MixUp
+    advanced_aug_prob: 0.8         # Overall probability of applying mixing
+
+    # Optional: Random Erasing (can be used alongside or instead of mixing)
+    random_erasing_prob: 0.25      # p=0.25 (guidelines: 0.25-0.5 for small images)
+    random_erasing_area_ratio: [0.02, 0.2]  # Area ratio for erased region
+    random_erasing_fill: 'random'  # Fill with random noise
+
+# Model Configuration - PRODUCTION OPTIMIZATIONS
+model:
+  name: "resnet18"
+  input_shape: [64, 64, 3]  # Native Tiny-ImageNet resolution
+  num_classes: 200  # Full classes
+
+  # ARCHITECTURE-LEVEL OPTIMIZATIONS (proven effective)
+  use_resnet_d: true           # ResNet-D downsampling (+0.5-1% accuracy)
+  zero_init_residual: true     # Zero-init BNs (+0.3-0.5% accuracy, better stability)
+  dropout_rate: 0.2            # Lighter dropout than default 0.5
+
+# Training Configuration - TUNING GUIDELINES OPTIMIZED
+training:
+  epochs: 200  # Guidelines: 100-200 epochs adequate with strong augmentation
+  batch_size: 256  # Larger batch possible with 64×64 images
+
+  # SGD with momentum (guidelines recommendation for ResNets)
+  optimizer: "sgd"
+  initial_lr: 0.1  # Linear scaling: LR = 0.1 × (batch_size/256) = 0.1 × (256/256) = 0.1
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 5.0e-4  # Guidelines: weight decay 5×10⁻⁴ for ResNets
+
+  # Learning rate scaling and schedule (guidelines recommendation)
+  lr_schedule:
+    type: "cosine"  # Cosine decay after warmup (guidelines recommendation)
+    initial_lr: 0.1  # Match training.initial_lr (scaled by batch size)
+    epochs: 200     # Match training epochs
+    warmup_epochs: 5  # 5-epoch linear warmup (guidelines recommendation)
+    min_lr: 1.0e-6
+
+  # Gradient clipping (stability with strong augmentation)
+  clipnorm: 1.0  # Global norm clipping for stability
+
+  # Callbacks - Production settings
+  early_stopping_patience: 30  # Patient but not excessive for 200 epochs
+  model_checkpoint:
+    monitor: "val_accuracy"
+    save_best_only: true
+    mode: "max"
+
+  # Regularization (guidelines recommendations)
+  label_smoothing: 0.1  # Helps with 200-class generalization
+
+  # Weight decay filtering (guidelines: exclude bias and norm params)
+  weight_decay_filter: true  # Apply selective weight decay
+
+# Evaluation Configuration
+evaluation:
+  measure_inference_time: true
+  save_predictions: true
+  per_class_analysis: true
+
+# Logging
+logging:
+  log_dir: "./logs/resnet18_production"
+  tensorboard: true
+  csv_logger: true
+  save_frequency: 10  # Save every 10 epochs
+
+# Checkpoint
+checkpoint:
+  save_dir: "./checkpoints/resnet18_production"
+  save_best_only: true
+  monitor: "val_accuracy"

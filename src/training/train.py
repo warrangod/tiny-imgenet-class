@@ -47,6 +47,7 @@ from src.models.model_architectures import get_model
 from src.training.train_utils import (
     create_callbacks,
     get_optimizer,
+    calculate_scaled_learning_rate,
 )
 
 print(f"TensorFlow: {tf.__version__}")
@@ -118,6 +119,24 @@ def prepare_datasets(config: dict):
     # Create datasets
     print("Loading dataset from HuggingFace...")
     train_dataset, val_dataset, test_dataset = dataset_creator.create_datasets()
+
+    # Convert validation/test labels to one-hot if MixUp/CutMix is enabled
+    # (Training labels are already one-hot from MixUp/CutMix augmentation)
+    augmentation_config = data_config.get('augmentation', {})
+    mixup_alpha = augmentation_config.get('mixup_alpha', 0.0)
+    cutmix_alpha = augmentation_config.get('cutmix_alpha', 0.0)
+    advanced_aug_enabled = (mixup_alpha > 0) or (cutmix_alpha > 0)
+
+    if advanced_aug_enabled:
+        print(f"  ✅ MixUp/CutMix enabled → converting val/test labels to one-hot for consistency")
+        num_classes = data_config.get('num_classes', None) or 200
+
+        def convert_labels_to_onehot(images, labels):
+            """Convert integer labels to one-hot encoding."""
+            return images, tf.one_hot(tf.cast(labels, tf.int32), depth=num_classes)
+
+        val_dataset = val_dataset.map(convert_labels_to_onehot, num_parallel_calls=tf.data.AUTOTUNE)
+        test_dataset = test_dataset.map(convert_labels_to_onehot, num_parallel_calls=tf.data.AUTOTUNE)
 
     # Get dataset sizes
     hf_dataset = dataset_creator.load_hf_dataset()
@@ -255,68 +274,159 @@ def train_model(
     # Get training config
     train_config = config['training']
     
-    # Create optimizer (with gradient clipping if specified)
+    # Create optimizer (with LR scaling, gradient clipping, and weight decay filtering)
     print(f"\nSetting up optimizer: {train_config['optimizer']}...")
+
+    # Apply learning rate scaling if enabled
+    learning_rate = train_config['initial_lr']
+    lr_scaling_config = train_config.get('lr_scaling', {})
+    if lr_scaling_config.get('enabled', False):
+        batch_size = train_config['batch_size']
+        base_lr = lr_scaling_config.get('base_lr', train_config['initial_lr'])
+        base_batch_size = lr_scaling_config.get('base_batch_size', None)
+
+        learning_rate = calculate_scaled_learning_rate(
+            base_lr=base_lr,
+            batch_size=batch_size,
+            optimizer_name=train_config['optimizer'],
+            base_batch_size=base_batch_size
+        )
+
+        print(f"  ✅ Learning rate scaling applied:")
+        print(f"     Base LR: {base_lr} (batch size {base_batch_size or 'auto'})")
+        print(f"     Current LR: {learning_rate:.6f} (batch size {batch_size})")
+        print(f"     Scaling factor: {learning_rate/base_lr:.3f}")
+
     optimizer = get_optimizer(
         optimizer_name=train_config['optimizer'],
-        learning_rate=train_config['initial_lr'],
+        learning_rate=learning_rate,
         momentum=train_config.get('momentum', 0.9),
         weight_decay=train_config.get('weight_decay', 0.0),
         clipnorm=train_config.get('clipnorm', None),
+        weight_decay_filter=train_config.get('weight_decay_filter', None),
+        model=model,  # Required for weight decay filtering
     )
 
     # Compile model (with label smoothing if specified)
     print("Compiling model...")
     label_smoothing = train_config.get('label_smoothing', 0.0)
 
-    if label_smoothing > 0:
-        # Custom loss function with label smoothing
-        # TensorFlow 2.20 doesn't support label_smoothing in SparseCategoricalCrossentropy
-        # We need to implement it manually
-        def sparse_categorical_crossentropy_with_label_smoothing(y_true, y_pred):
-            """
-            Sparse categorical crossentropy with label smoothing.
+    # Check if MixUp or CutMix is enabled (need one-hot labels for these)
+    augmentation_config = dataset_info.get('augmentation', {})
+    mixup_alpha = augmentation_config.get('mixup_alpha', 0.0)
+    cutmix_alpha = augmentation_config.get('cutmix_alpha', 0.0)
+    advanced_aug_enabled = (mixup_alpha > 0) or (cutmix_alpha > 0)
 
-            Label smoothing replaces hard 0/1 targets with:
-            - Correct class: 1 - label_smoothing + label_smoothing/num_classes
-            - Other classes: label_smoothing/num_classes
-            """
-            num_classes = tf.shape(y_pred)[-1]
-            y_true = tf.cast(y_true, tf.int32)
+    if advanced_aug_enabled:
+        # MixUp/CutMix enabled → use categorical_crossentropy for one-hot labels
+        print("  ✅ Advanced augmentations detected (MixUp/CutMix) → using categorical_crossentropy for one-hot labels")
 
-            # Convert sparse labels to one-hot
-            y_true_one_hot = tf.one_hot(y_true, depth=num_classes)
+        if label_smoothing > 0:
+            # Custom loss function with label smoothing for one-hot labels
+            def categorical_crossentropy_with_label_smoothing(y_true, y_pred):
+                """
+                Categorical crossentropy with label smoothing for one-hot labels.
 
-            # Apply label smoothing
-            y_true_smooth = y_true_one_hot * (1.0 - label_smoothing) + label_smoothing / tf.cast(num_classes, tf.float32)
+                Label smoothing replaces hard 0/1 targets with:
+                - Correct class: 1 - label_smoothing + label_smoothing/num_classes
+                - Other classes: label_smoothing/num_classes
+                """
+                num_classes = tf.shape(y_pred)[-1]
 
-            # Compute categorical crossentropy
-            loss = tf.keras.losses.categorical_crossentropy(y_true_smooth, y_pred, from_logits=False)
+                # Apply label smoothing
+                y_true_smooth = y_true * (1.0 - label_smoothing) + label_smoothing / tf.cast(num_classes, tf.float32)
 
-            return loss
+                # Compute categorical crossentropy
+                loss = tf.keras.losses.categorical_crossentropy(y_true_smooth, y_pred, from_logits=False)
 
-        loss_fn = sparse_categorical_crossentropy_with_label_smoothing
+                return loss
+
+            loss_fn = categorical_crossentropy_with_label_smoothing
+            metrics = [
+                'accuracy',
+                tf.keras.metrics.TopKCategoricalAccuracy(k=5, name='top5_accuracy'),  # Note: TopK (not SparseTopK)
+            ]
+        else:
+            # Standard categorical_crossentropy for one-hot labels
+            loss_fn = 'categorical_crossentropy'
+            metrics = [
+                'accuracy',
+                tf.keras.metrics.TopKCategoricalAccuracy(k=5, name='top5_accuracy'),  # Note: TopK (not SparseTopK)
+            ]
     else:
-        loss_fn = 'sparse_categorical_crossentropy'
+        # No advanced augmentations → use sparse categorical crossentropy for integer labels
+        print("  ✅ Using sparse categorical_crossentropy for integer labels")
+
+        if label_smoothing > 0:
+            # Custom loss function with label smoothing
+            # TensorFlow 2.20 doesn't support label_smoothing in SparseCategoricalCrossentropy
+            # We need to implement it manually
+            def sparse_categorical_crossentropy_with_label_smoothing(y_true, y_pred):
+                """
+                Sparse categorical crossentropy with label smoothing.
+
+                Label smoothing replaces hard 0/1 targets with:
+                - Correct class: 1 - label_smoothing + label_smoothing/num_classes
+                - Other classes: label_smoothing/num_classes
+                """
+                num_classes = tf.shape(y_pred)[-1]
+                y_true = tf.cast(y_true, tf.int32)
+
+                # Convert sparse labels to one-hot
+                y_true_one_hot = tf.one_hot(y_true, depth=num_classes)
+
+                # Apply label smoothing
+                y_true_smooth = y_true_one_hot * (1.0 - label_smoothing) + label_smoothing / tf.cast(num_classes, tf.float32)
+
+                # Compute categorical crossentropy
+                loss = tf.keras.losses.categorical_crossentropy(y_true_smooth, y_pred, from_logits=False)
+
+                return loss
+
+            loss_fn = sparse_categorical_crossentropy_with_label_smoothing
+            metrics = [
+                'accuracy',
+                tf.keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy'),
+            ]
+        else:
+            # Standard sparse categorical crossentropy for integer labels
+            loss_fn = 'sparse_categorical_crossentropy'
+            metrics = [
+                'accuracy',
+                tf.keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy'),
+            ]
 
     model.compile(
         optimizer=optimizer,
         loss=loss_fn,
-        metrics=[
-            'accuracy',
-            tf.keras.metrics.SparseTopKCategoricalAccuracy(k=5, name='top5_accuracy'),
-        ],
+        metrics=metrics,
     )
 
     print(f"  Optimizer: {train_config['optimizer']}")
     print(f"  Initial LR: {train_config['initial_lr']}")
+
+    # Show LR scaling info if applied
+    if lr_scaling_config.get('enabled', False):
+        print(f"  Scaled LR: {learning_rate:.6f} (scaling factor: {learning_rate/train_config['initial_lr']:.3f})")
+
     print(f"  Weight decay: {train_config.get('weight_decay', 0.0)}")
     if train_config.get('clipnorm'):
         print(f"  Gradient clipping: {train_config['clipnorm']} (global norm)")
+    if train_config.get('weight_decay_filter') is not None:
+        filter_status = "ENABLED" if train_config.get('weight_decay_filter') else "DISABLED"
+        print(f"  Weight decay filtering: {filter_status} (exclude bias & norm params)")
     if label_smoothing > 0:
         print(f"  Label smoothing: {label_smoothing}")
-    print(f"  Loss: sparse_categorical_crossentropy")
-    print(f"  Metrics: accuracy, top-5 accuracy")
+
+    if advanced_aug_enabled:
+        print(f"  Loss: categorical_crossentropy (one-hot labels for MixUp/CutMix)")
+    else:
+        print(f"  Loss: sparse_categorical_crossentropy (integer labels)")
+
+    if advanced_aug_enabled:
+        print(f"  Metrics: accuracy, top-5 accuracy (one-hot compatible)")
+    else:
+        print(f"  Metrics: accuracy, top-5 accuracy (integer compatible)")
     
     # Create callbacks
     print(f"\nSetting up callbacks...")
@@ -514,7 +624,7 @@ def save_model_artifacts(model: keras.Model, save_path: Path):
     print(f"  ✓ Full model (H5) saved to: {h5_path}")
     
     # Save model weights only
-    weights_path = save_path / 'model_weights.h5'
+    weights_path = save_path / 'model_weights.weights.h5'
     model.save_weights(weights_path)
     print(f"  ✓ Model weights saved to: {weights_path}")
     
@@ -606,7 +716,11 @@ def save_experiment_summary(config: dict, metrics: dict, dataset_info: dict, sav
         f.write(f"  Test samples: {summary['dataset']['test_size']:,} (for final evaluation only)\n")
         f.write(f"  Batch size: {summary['dataset']['batch_size']}\n")
         f.write(f"  Image size: {summary['dataset']['image_size']}\n")
-        f.write(f"  NOTE: {summary['dataset']['note']}\n\n")
+
+        # Add note if it exists
+        if 'note' in summary['dataset']:
+            f.write(f"  NOTE: {summary['dataset']['note']}\n")
+        f.write("\n")
         
         f.write("TRAINING\n")
         f.write("-" * 80 + "\n")

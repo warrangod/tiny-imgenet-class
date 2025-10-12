@@ -356,8 +356,8 @@ def generate_comparison_report(results: List[Dict]):
     sorted_results = sorted(results, key=lambda x: x.get('test_accuracy', x['best_val_accuracy']), reverse=True)
 
     # Print comparison table with TEST accuracy
-    print(f"{'Model':<20} {'Params (M)':<12} {'Test Acc':<10} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12}")
-    print("-" * 80)
+    print(f"{'Model':<20} {'Params (M)':<12} {'Test Acc':<10} {'Val Acc':<10} {'Top-5':<10} {'Train (hrs)':<12} {'Infer (ms)':<12}")
+    print("-" * 92)
 
     for result in sorted_results:
         model = result['model_name']
@@ -365,9 +365,16 @@ def generate_comparison_report(results: List[Dict]):
         test_acc = result.get('test_accuracy', 0) * 100  # Use test accuracy if available
         val_acc = result['best_val_accuracy'] * 100
         top5 = result.get('test_top5_accuracy', result['final_val_top5']) * 100
+        train_time = result.get('training_time_hours', 0)
         infer_time = result['inference_time_ms'] if isinstance(result['inference_time_ms'], str) else f"{result['inference_time_ms']:.2f}"
 
-        print(f"{model:<20} {params:<12.2f} {test_acc:<10.2f} {val_acc:<10.2f} {top5:<10.2f} {infer_time:<12}")
+        # Format training time
+        if train_time > 0:
+            train_time_formatted = f"{train_time:.3f}"
+        else:
+            train_time_formatted = "N/A"
+
+        print(f"{model:<20} {params:<12.2f} {test_acc:<10.2f} {val_acc:<10.2f} {top5:<10.2f} {train_time_formatted:<12} {infer_time:<12}")
     
     print("\n" + "="*80)
     print("WINNER: Best accuracy-efficiency trade-off")
@@ -379,6 +386,7 @@ def generate_comparison_report(results: List[Dict]):
     print(f"Test Accuracy: {winner.get('test_accuracy', 0)*100:.2f}% (unseen data)")
     print(f"Best Val Accuracy: {winner['best_val_accuracy']*100:.2f}%")
     print(f"Parameters: {winner['parameters']/1e6:.2f}M")
+    print(f"Training Time: {winner.get('training_time_hours', 0):.3f} hours")
     if winner['inference_time_ms'] != 'N/A':
         print(f"Inference time: {winner['inference_time_ms']:.2f}ms")
     print(f"\nDescription: {winner['description']}")
@@ -389,8 +397,8 @@ def generate_comparison_report(results: List[Dict]):
     with open(report_file, 'w') as f:
         f.write("EXPERIMENT COMPARISON REPORT\n")
         f.write("="*80 + "\n\n")
-        f.write(f"{'Model':<20} {'Params (M)':<12} {'Test Acc':<10} {'Val Acc':<10} {'Top-5':<10} {'Infer (ms)':<12}\n")
-        f.write("-" * 80 + "\n")
+        f.write(f"{'Model':<20} {'Params (M)':<12} {'Test Acc':<10} {'Val Acc':<10} {'Top-5':<10} {'Train (hrs)':<12} {'Infer (ms)':<12}\n")
+        f.write("-" * 92 + "\n")
 
         for result in sorted_results:
             model = result['model_name']
@@ -398,9 +406,16 @@ def generate_comparison_report(results: List[Dict]):
             test_acc = result.get('test_accuracy', 0) * 100
             val_acc = result['best_val_accuracy'] * 100
             top5 = result.get('test_top5_accuracy', result['final_val_top5']) * 100
+            train_time = result.get('training_time_hours', 0)
             infer_time = result['inference_time_ms'] if isinstance(result['inference_time_ms'], str) else f"{result['inference_time_ms']:.2f}"
 
-            f.write(f"{model:<20} {params:<12.2f} {test_acc:<10.2f} {val_acc:<10.2f} {top5:<10.2f} {infer_time:<12}\n")
+            # Format training time
+            if train_time > 0:
+                train_time_formatted = f"{train_time:.3f}"
+            else:
+                train_time_formatted = "N/A"
+
+            f.write(f"{model:<20} {params:<12.2f} {test_acc:<10.2f} {val_acc:<10.2f} {top5:<10.2f} {train_time_formatted:<12} {infer_time:<12}\n")
     
     print(f"\n✅ Report saved to: {report_file}")
 

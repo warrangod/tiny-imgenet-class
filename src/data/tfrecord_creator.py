@@ -15,6 +15,59 @@ from datasets import load_dataset
 from tqdm import tqdm
 
 
+def _fill_rectangle(image: tf.Tensor,
+                    center_width: tf.Tensor,
+                    center_height: tf.Tensor,
+                    half_width: tf.Tensor,
+                    half_height: tf.Tensor,
+                    replace: Optional[tf.Tensor] = None) -> tf.Tensor:
+    """
+    Fill blank area - exact copy from TensorFlow official reference.
+
+    Args:
+        image: Input image tensor
+        center_width: Center x-coordinate of the rectangle
+        center_height: Center y-coordinate of the rectangle
+        half_width: Half width of the rectangle
+        half_height: Half height of the rectangle
+        replace: Replacement values (if None, uses random noise)
+
+    Returns:
+        Image with rectangle filled
+    """
+    image_height = tf.shape(image)[0]
+    image_width = tf.shape(image)[1]
+
+    lower_pad = tf.maximum(0, center_height - half_height)
+    upper_pad = tf.maximum(0, image_height - center_height - half_height)
+    left_pad = tf.maximum(0, center_width - half_width)
+    right_pad = tf.maximum(0, image_width - center_width - half_width)
+
+    # FIXED: Use tf.stack to create shape tensor instead of Python list with tensor values
+    # This avoids "unknown TensorShape" error when TensorFlow tries to call as_list()
+    cutout_height = image_height - (lower_pad + upper_pad)
+    cutout_width = image_width - (left_pad + right_pad)
+    cutout_shape = tf.stack([cutout_height, cutout_width])
+
+    padding_dims = [[lower_pad, upper_pad], [left_pad, right_pad]]
+    mask = tf.pad(
+        tf.zeros(cutout_shape, dtype=image.dtype),
+        padding_dims,
+        constant_values=1)
+    mask = tf.expand_dims(mask, -1)
+    mask = tf.tile(mask, [1, 1, 3])
+
+    if replace is None:
+        fill = tf.random.normal(tf.shape(image), dtype=image.dtype)
+    elif isinstance(replace, tf.Tensor):
+        fill = replace
+    else:
+        fill = tf.ones_like(image, dtype=image.dtype) * replace
+
+    image = tf.where(tf.equal(mask, 0), fill, image)
+    return image
+
+
 class TinyImageNetTFDataset:
     """Convert and prepare TensorFlow Dataset for Tiny ImageNet."""
 
@@ -66,13 +119,29 @@ class TinyImageNetTFDataset:
         # 2. Rotation reduced to ±10° (paper uses 10, not 20)
         # 3. No vertical flip (not in paper)
         # 4. Increased color jitter to match paper (0.2 instead of 0.1)
+        # 5. Advanced augmentations: MixUp and CutMix (optional, disabled by default)
         self.aug_config = augmentation_config or {
+            # Basic augmentations (existing)
             'horizontal_flip': True,
             'rotation_degrees': 10,  # Paper uses ±10°
             'brightness_delta': 0.2,  # Paper uses 0.2
             'contrast_range': (0.8, 1.2),  # Paper uses 0.2 range
             'saturation_range': (0.8, 1.2),  # Paper uses 0.2 range
             'augmentation_multiplier': 1,  # Paper default: 1 (on-the-fly), can use 3+ for more data
+
+            # Advanced augmentations (MixUp and CutMix) - optional
+            # Documentation recommends MixUp α=0.2-0.4, CutMix α=1.0
+            'mixup_alpha': 0.0,  # 0 = disabled, recommended 0.2-0.4
+            'cutmix_alpha': 0.0,  # 0 = disabled, recommended 1.0
+            'mixup_prob': 0.5,    # Probability of choosing MixUp when enabled
+            'cutmix_prob': 0.5,   # Probability of choosing CutMix when enabled
+            'advanced_aug_prob': 0.8,  # Overall probability of applying advanced augmentation
+
+            # Random Erasing (Cutout) augmentation - optional
+            # Documentation recommends 0.25-0.5 probability for small images
+            'random_erasing_prob': 0.0,  # 0 = disabled, recommended 0.25-0.5
+            'random_erasing_area_ratio': (0.02, 0.2),  # Min/max area ratio for erased region
+            'random_erasing_fill': 'random',  # Fill method: 'random', 'mean', 'noise'
         }
 
     def load_hf_dataset(self) -> Dict:
@@ -146,6 +215,10 @@ class TinyImageNetTFDataset:
         # Normalize to [0, 1]
         image = tf.cast(image, tf.float32) / 255.0
 
+        # Apply Random Erasing (Cutout) if enabled
+        if augment and self.aug_config.get('random_erasing_prob', 0.0) > 0:
+            image = self._random_erasing_augmentation(image)
+
         # Standardize using ImageNet statistics (paper uses this)
         mean = tf.constant([0.485, 0.456, 0.406])
         std = tf.constant([0.229, 0.224, 0.225])
@@ -199,6 +272,401 @@ class TinyImageNetTFDataset:
         )
 
         return tf.squeeze(image_rotated, 0)
+
+    def _sample_from_beta(self, alpha: float, beta: float, shape) -> tf.Tensor:
+        """
+        Sample from Beta distribution using Gamma distributions.
+
+        This is the efficient way to sample from Beta(α, β) distribution.
+        If X ~ Gamma(α, 1) and Y ~ Gamma(β, 1), then X/(X+Y) ~ Beta(α, β)
+
+        Args:
+            alpha: Alpha parameter of Beta distribution
+            beta: Beta parameter of Beta distribution
+            shape: Shape of the output tensor
+
+        Returns:
+            Tensor with samples from Beta(alpha, beta) distribution
+        """
+        sample_alpha = tf.random.gamma(shape, alpha, beta=1.0)
+        sample_beta = tf.random.gamma(shape, beta, beta=1.0)
+        return sample_alpha / (sample_alpha + sample_beta)
+
+    
+    def _mixup_augmentation(self, images: tf.Tensor, labels: tf.Tensor, alpha: float) -> Tuple[tf.Tensor, tf.Tensor]:
+        """
+        Apply MixUp augmentation to a batch of images and labels.
+
+        MixUp creates new training samples by linearly interpolating between two random
+        images and their labels: λ * image_i + (1-λ) * image_j.
+
+        Args:
+            images: Batch of images (batch_size, height, width, channels)
+            labels: Batch of labels (batch_size,)
+            alpha: MixUp hyperparameter (recommended 0.2-0.4)
+
+        Returns:
+            Tuple of (mixed_images, mixed_labels)
+        """
+        if alpha <= 0:
+            return images, labels
+
+        # Sample λ from Beta(α, α) distribution efficiently
+        lam = self._sample_from_beta(alpha, alpha, tf.shape(labels))
+
+        # Reshape lambda for broadcasting based on STATIC tensor rank (not dynamic tf.rank)
+        # Use Python if on .shape.rank (static) instead of tf.cond on tf.rank() (dynamic)
+        # This matches the official TensorFlow implementation
+        if images.shape.rank == 4:
+            lam_images = tf.reshape(lam, [-1, 1, 1, 1])
+        elif images.shape.rank == 5:
+            lam_images = tf.reshape(lam, [-1, 1, 1, 1, 1])
+        else:
+            raise ValueError(f'Bad image rank: {images.shape.rank}')
+
+        # Apply MixUp to images
+        lam_cast = tf.cast(lam_images, dtype=images.dtype)
+        mixed_images = lam_cast * images + (1. - lam_cast) * tf.reverse(images, [0])
+
+        # Apply MixUp to labels
+        # Convert labels to one-hot encoding
+        num_classes = tf.cast(self.num_classes, tf.int32)
+        labels_one_hot = tf.one_hot(labels, depth=num_classes)
+        shuffled_labels_one_hot = tf.one_hot(tf.reverse(labels, [0]), depth=num_classes)
+
+        # Mix labels - use original lam (not reshaped version for images)
+        # Official TF implementation returns tf.squeeze(lam) and reshapes here
+        # Direct reshape works because lam has concrete shape [batch_size]
+        lam_labels = tf.reshape(lam, [-1, 1])
+        mixed_labels = lam_labels * labels_one_hot + (1. - lam_labels) * shuffled_labels_one_hot
+
+        return mixed_images, mixed_labels
+
+    def _cutmix_augmentation(self, images: tf.Tensor, labels: tf.Tensor, alpha: float) -> Tuple[tf.Tensor, tf.Tensor]:
+        """
+        Apply CutMix augmentation to a batch of images and labels.
+
+        CutMix cuts a random rectangular patch from one image and pastes it onto another.
+        The labels are mixed proportionally to the patch area.
+
+        Args:
+            images: Batch of images (batch_size, height, width, channels)
+            labels: Batch of labels (batch_size,)
+            alpha: CutMix hyperparameter (recommended 1.0)
+
+        Returns:
+            Tuple of (mixed_images, mixed_labels)
+        """
+        if alpha <= 0:
+            return images, labels
+
+        # Sample λ from Beta(α, α) distribution efficiently
+        lam = self._sample_from_beta(alpha, alpha, tf.shape(labels))
+
+        batch_size = tf.shape(images)[0]
+
+        # Handle different tensor ranks
+        image_rank = tf.rank(images)
+        image_height = tf.cond(
+            tf.equal(image_rank, 4),
+            lambda: tf.shape(images)[1],
+            lambda: tf.shape(images)[2]
+        )
+        image_width = tf.cond(
+            tf.equal(image_rank, 4),
+            lambda: tf.shape(images)[2],
+            lambda: tf.shape(images)[3]
+        )
+
+        # Calculate ratio for bounding box
+        ratio = tf.math.sqrt(1 - lam)
+
+        # Calculate cut dimensions - FIXED BUG: using correct reference (our fix!)
+        cut_height = tf.cast(ratio * tf.cast(image_height, dtype=tf.float32), dtype=tf.int32)
+        cut_width = tf.cast(ratio * tf.cast(image_width, dtype=tf.float32), dtype=tf.int32)
+
+        # Generate random center positions
+        random_center_height = tf.random.uniform(
+            shape=[batch_size], minval=0, maxval=image_height, dtype=tf.int32)
+        random_center_width = tf.random.uniform(
+            shape=[batch_size], minval=0, maxval=image_width, dtype=tf.int32)
+
+        # Apply CutMix using exact reference approach with external _fill_rectangle
+        # FIXED: Use None for dynamic dimensions to avoid "unknown TensorShape" error
+        # tf.map_fn processes one element at a time, so we specify shape without batch dimension
+        mixed_images = tf.map_fn(
+            lambda x: _fill_rectangle(*x),
+            (images, random_center_width, random_center_height, cut_width // 2,
+             cut_height // 2, tf.reverse(images, [0])),
+            dtype=(
+                images.dtype, tf.int32, tf.int32, tf.int32, tf.int32, images.dtype),
+            fn_output_signature=tf.TensorSpec(shape=[None, None, None], dtype=images.dtype)
+        )
+
+        # Calculate lambda based on actual patch area
+        bbox_area = cut_height * cut_width
+        lam = 1. - tf.cast(bbox_area, dtype=tf.float32) / tf.cast(image_height * image_width, dtype=tf.float32)
+
+        # Convert labels to one-hot encoding
+        num_classes = tf.cast(self.num_classes, tf.int32)
+        labels_one_hot = tf.one_hot(labels, depth=num_classes)
+        shuffled_labels_one_hot = tf.one_hot(tf.reverse(labels, [0]), depth=num_classes)
+
+        # Mix labels based on actual lambda
+        lam_labels = tf.reshape(lam, [-1, 1])
+        mixed_labels = lam_labels * labels_one_hot + (1. - lam_labels) * shuffled_labels_one_hot
+
+        return mixed_images, mixed_labels
+
+    def _apply_advanced_augmentation(self, images: tf.Tensor, labels: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
+        """
+        Apply optional advanced augmentations (MixUp/CutMix) to a batch of images and labels.
+
+        This method applies either MixUp or CutMix based on the configuration probabilities.
+        If both are enabled, one is chosen randomly for each batch.
+
+        Args:
+            images: Batch of images (batch_size, height, width, channels)
+            labels: Batch of labels (batch_size,) - integer labels
+
+        Returns:
+            Tuple of (augmented_images, augmented_labels)
+            augmented_labels may be one-hot encoded if MixUp/CutMix is applied
+        """
+        mixup_alpha = self.aug_config.get('mixup_alpha', 0.0)
+        cutmix_alpha = self.aug_config.get('cutmix_alpha', 0.0)
+        advanced_aug_prob = self.aug_config.get('advanced_aug_prob', 0.0)
+        mixup_prob = self.aug_config.get('mixup_prob', 0.5)
+        cutmix_prob = self.aug_config.get('cutmix_prob', 0.5)
+
+        # Check if any advanced augmentation is enabled
+        if mixup_alpha <= 0 and cutmix_alpha <= 0:
+            return images, labels
+
+        # Determine if we should apply advanced augmentation for this batch
+        apply_aug = tf.random.uniform([]) < advanced_aug_prob
+
+        # Use tf.cond for consistent return types in graph mode
+        # Convert original labels to one-hot for consistent return types
+        num_classes = tf.cast(self.num_classes, tf.int32)
+        labels_one_hot = tf.one_hot(labels, depth=num_classes)
+
+        return tf.cond(
+            apply_aug,
+            lambda: self._apply_mixup_or_cutmix(images, labels, mixup_alpha, cutmix_alpha, mixup_prob, cutmix_prob),
+            lambda: (images, labels_one_hot)
+        )
+
+    def _apply_mixup_or_cutmix(self, images: tf.Tensor, labels: tf.Tensor,
+                              mixup_alpha: float, cutmix_alpha: float,
+                              mixup_prob: float, cutmix_prob: float) -> Tuple[tf.Tensor, tf.Tensor]:
+        """
+        Apply either MixUp or CutMix based on configuration.
+
+        Args:
+            images: Batch of images
+            labels: Batch of labels
+            mixup_alpha: MixUp alpha parameter
+            cutmix_alpha: CutMix alpha parameter
+            mixup_prob: Probability of choosing MixUp
+            cutmix_prob: Probability of choosing CutMix
+
+        Returns:
+            Tuple of (augmented_images, augmented_labels)
+        """
+        # Choose between MixUp and CutMix if both are enabled
+        if mixup_alpha > 0 and cutmix_alpha > 0:
+            # Both enabled: choose randomly
+            use_mixup = tf.random.uniform([]) < (mixup_prob / (mixup_prob + cutmix_prob))
+            return tf.cond(
+                use_mixup,
+                lambda: self._mixup_augmentation(images, labels, mixup_alpha),
+                lambda: self._cutmix_augmentation(images, labels, cutmix_alpha)
+            )
+        elif mixup_alpha > 0:
+            # Only MixUp enabled
+            return self._mixup_augmentation(images, labels, mixup_alpha)
+        else:
+            # Only CutMix enabled
+            return self._cutmix_augmentation(images, labels, cutmix_alpha)
+
+    def _random_erasing_augmentation(self, image: tf.Tensor) -> tf.Tensor:
+        """
+        Apply Random Erasing (Cutout) augmentation to a single image.
+
+        Random Erasing randomly selects a rectangular region in an image and erases its pixels
+        with random values. This forces the model to learn from incomplete information and
+        improves robustness to occlusion.
+
+        Args:
+            image: Input image tensor (height, width, channels)
+
+        Returns:
+            Image with random region erased
+        """
+        # Get configuration
+        prob = self.aug_config.get('random_erasing_prob', 0.25)
+        area_ratio_range = self.aug_config.get('random_erasing_area_ratio', (0.02, 0.2))
+        min_aspect = self.aug_config.get('min_aspect', 0.3)
+        max_aspect = self.aug_config.get('max_aspect', None) or 1.0 / min_aspect
+        fill_method = self.aug_config.get('random_erasing_fill', 'random')
+        trials = self.aug_config.get('trials', 10)
+        min_count = self.aug_config.get('min_count', 1)
+        max_count = self.aug_config.get('max_count', 1)
+
+        # Apply random erasing with specified probability
+        uniform_random = tf.random.uniform(shape=[], minval=0., maxval=1.0)
+        if tf.greater(uniform_random, prob):
+            return image
+
+        # Use tf.cond for conditional execution
+        return self._erase_area(
+            image, area_ratio_range, min_aspect, max_aspect,
+            fill_method, trials, min_count, max_count
+        )
+
+    @tf.function
+    def _erase_area(self, image: tf.Tensor, area_ratio_range: tuple,
+                   min_aspect: float, max_aspect: float, fill_method: str,
+                   trials: int, min_count: int, max_count: int) -> tf.Tensor:
+        """
+        Erase an area from the image with trial mechanism for valid placement.
+
+        Args:
+            image: Input image tensor
+            area_ratio_range: Tuple of (min_area, max_area) ratios
+            min_aspect: Minimum aspect ratio
+            max_aspect: Maximum aspect ratio
+            fill_method: Fill method for erased area
+            trials: Maximum number of trials for valid placement
+            min_count: Minimum number of rectangles to erase
+            max_count: Maximum number of rectangles to erase
+
+        Returns:
+            Image with erased area(s)
+        """
+        image_height = tf.shape(image)[0]
+        image_width = tf.shape(image)[1]
+        area = tf.cast(image_width * image_height, tf.float32)
+
+        # Determine number of rectangles to erase
+        if min_count == max_count:
+            count = min_count
+        else:
+            count = tf.random.uniform(
+                shape=[],
+                minval=int(min_count),
+                maxval=int(max_count - min_count + 1),
+                dtype=tf.int32
+            )
+
+        # Log-uniform aspect ratio sampling (more efficient than uniform)
+        min_log_aspect = tf.math.log(min_aspect)
+        max_log_aspect = tf.math.log(max_aspect)
+
+        # Helper function to erase a single rectangle
+        def erase_single_rectangle(img, trial_idx):
+            """Attempt to erase a single rectangle with retry mechanism."""
+            # Work around since break is not supported in tf.function
+            is_trial_successful = tf.constant(False)
+
+            def try_erase_attempt(args):
+                """Single attempt to erase a rectangle."""
+                current_img, success = args
+
+                # Generate target area
+                erase_area = tf.random.uniform(
+                    shape=[],
+                    minval=area * area_ratio_range[0],
+                    maxval=area * area_ratio_range[1]
+                )
+
+                # Log-uniform aspect ratio sampling
+                log_aspect = tf.random.uniform(
+                    shape=[],
+                    minval=min_log_aspect,
+                    maxval=max_log_aspect
+                )
+                aspect_ratio = tf.math.exp(log_aspect)
+
+                # Calculate rectangle dimensions
+                half_height = tf.cast(
+                    tf.math.round(tf.math.sqrt(erase_area * aspect_ratio) / 2),
+                    dtype=tf.int32
+                )
+                half_width = tf.cast(
+                    tf.math.round(tf.math.sqrt(erase_area / aspect_ratio) / 2),
+                    dtype=tf.int32
+                )
+
+                # Check if rectangle fits within image bounds
+                can_fit = tf.logical_and(
+                    2 * half_height < image_height,
+                    2 * half_width < image_width
+                )
+
+                def apply_erase():
+                    """Apply the rectangle erasing."""
+                    center_height = tf.random.uniform(
+                        shape=[],
+                        minval=0,
+                        maxval=image_height - 2 * half_height,
+                        dtype=tf.int32
+                    )
+                    center_width = tf.random.uniform(
+                        shape=[],
+                        minval=0,
+                        maxval=image_width - 2 * half_width,
+                        dtype=tf.int32
+                    )
+
+                    # Generate fill values based on method
+                    if fill_method == 'random':
+                        replace = tf.random.normal(tf.shape(img), dtype=img.dtype)
+                    elif fill_method == 'mean':
+                        replace = tf.constant([0.485, 0.456, 0.406], dtype=img.dtype)
+                        replace = tf.broadcast_to(replace, tf.shape(img))
+                    elif fill_method == 'noise':
+                        replace = tf.random.normal(
+                            tf.shape(img), mean=0.5, stddev=0.2, dtype=img.dtype
+                        )
+                        replace = tf.clip_by_value(replace, 0.0, 1.0)
+                    else:
+                        replace = None
+
+                    return _fill_rectangle(
+                        img, center_width, center_height, half_width, half_height, replace
+                    )
+
+                def no_change():
+                    """Return original image if can't fit."""
+                    return current_img
+
+                return tf.cond(can_fit, apply_erase, no_change)
+
+            # Perform trials with retry mechanism
+            def loop_condition(img, i, success):
+                return tf.logical_and(tf.less(i, trials), tf.logical_not(success))
+
+            def loop_body(current_img, i, success):
+                new_img = try_erase_attempt((current_img, success))
+                # For simplicity, we'll consider it successful (could be improved with success detection)
+                return new_img, i + 1, tf.constant(True)
+
+            _, _, final_success = tf.while_loop(
+                loop_condition,
+                loop_body,
+                (img, tf.constant(0), tf.constant(False)),
+                parallel_iterations=1
+            )
+
+            return img
+
+        # Simplified approach: apply single rectangle erasure if count > 0
+        if count > 0:
+            return erase_single_rectangle(image, trials)
+        else:
+            return image
 
     def hf_to_tf_generator(self, hf_dataset, augment: bool = False):
         """
@@ -364,7 +832,7 @@ class TinyImageNetTFDataset:
             buffer_size = min(50000, 10000 * augmentation_multiplier)  # Scale buffer with multiplier
             dataset = dataset.shuffle(buffer_size=buffer_size, reshuffle_each_iteration=True)
 
-        # Preprocess images (with augmentation if enabled)
+        # Preprocess images (with basic augmentation if enabled)
         # Random augmentation ops ensure different variations each epoch
         dataset = dataset.map(
             lambda img, label: (self.preprocess_image(img, augment), label),
@@ -373,6 +841,23 @@ class TinyImageNetTFDataset:
 
         # Batch
         dataset = dataset.batch(self.batch_size)
+
+        # Apply advanced augmentations (MixUp/CutMix) if enabled and this is training data
+        # These operate on batches for better performance
+        if augment:
+            # Check if any advanced augmentation is enabled
+            mixup_alpha = self.aug_config.get('mixup_alpha', 0.0)
+            cutmix_alpha = self.aug_config.get('cutmix_alpha', 0.0)
+
+            if mixup_alpha > 0 or cutmix_alpha > 0:
+                # Print advanced augmentation info once
+                print(f"   🎯 Advanced augmentations enabled: MixUp(α={mixup_alpha}), CutMix(α={cutmix_alpha})")
+
+                # Apply advanced augmentations at batch level
+                dataset = dataset.map(
+                    lambda imgs, lbls: self._apply_advanced_augmentation(imgs, lbls),
+                    num_parallel_calls=tf.data.AUTOTUNE,
+                )
 
         # Repeat indefinitely if requested (for training loops)
         if repeat:
@@ -451,7 +936,7 @@ class TinyImageNetTFDataset:
             train_samples,
             augment=True,
             shuffle=True,
-            repeat=False,
+            repeat=True,  # Fixed: Repeat indefinitely for on-the-fly augmentation variety
         )
 
         # Create validation dataset (without augmentation)
@@ -561,7 +1046,37 @@ class TinyImageNetTFDataset:
             f.write(f"  - Random rotation: ±{self.aug_config['rotation_degrees']}°\n")
             f.write(f"  - Random brightness: ±{self.aug_config['brightness_delta']*100:.0f}%\n")
             f.write(f"  - Random contrast: {self.aug_config['contrast_range']}\n")
-            f.write(f"  - Random saturation: {self.aug_config['saturation_range']}\n\n")
+            f.write(f"  - Random saturation: {self.aug_config['saturation_range']}\n")
+
+            # Advanced augmentations (MixUp and CutMix)
+            mixup_alpha = self.aug_config.get('mixup_alpha', 0.0)
+            cutmix_alpha = self.aug_config.get('cutmix_alpha', 0.0)
+            advanced_aug_prob = self.aug_config.get('advanced_aug_prob', 0.0)
+
+            if mixup_alpha > 0 or cutmix_alpha > 0:
+                f.write("\nAdvanced Augmentations (Batch-level):\n")
+                f.write("-"*60 + "\n")
+                if mixup_alpha > 0:
+                    f.write(f"  - MixUp: α={mixup_alpha} (linear blending of images and labels)\n")
+                if cutmix_alpha > 0:
+                    f.write(f"  - CutMix: α={cutmix_alpha} (patch replacement with label mixing)\n")
+                f.write(f"  - Application probability: {advanced_aug_prob:.1%}\n")
+                f.write("  - Mutual exclusion: MixUp and CutMix applied alternately\n")
+            else:
+                f.write("\nAdvanced Augmentations: DISABLED (mixup_alpha=0, cutmix_alpha=0)\n")
+
+            # Random Erasing augmentation
+            random_erasing_prob = self.aug_config.get('random_erasing_prob', 0.0)
+            if random_erasing_prob > 0:
+                f.write("\nRandom Erasing (Cutout):\n")
+                f.write("-"*60 + "\n")
+                f.write(f"  - Probability: {random_erasing_prob:.1%}\n")
+                f.write(f"  - Area ratio: {self.aug_config.get('random_erasing_area_ratio', (0.02, 0.2))}\n")
+                f.write(f"  - Fill method: {self.aug_config.get('random_erasing_fill', 'random')}\n")
+                f.write("  - Applied after basic augmentations, before normalization\n")
+            else:
+                f.write("\nRandom Erasing: DISABLED (random_erasing_prob=0)\n")
+            f.write("\n")
 
             f.write("Rationale:\n")
             f.write("-"*60 + "\n")

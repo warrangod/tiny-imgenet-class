@@ -17,20 +17,20 @@ Based on EDA findings:
 
 Dataset Configuration
 ------------------------------------------------------------
-Batch size: 128
+Batch size: 256
 Image size: (64, 64)
-Number of classes: 30
+Number of classes: 200
 Train/Val split ratio: 80.0%
 
-Training samples (before augmentation): 12,000
+Training samples (before augmentation): 80,000
 Augmentation multiplier: 1x
-Training samples (after augmentation): 12,000
+Training samples (after augmentation): 80,000
   → Samples per class: 400
-Validation samples: 3,000
-Test samples: 1,500
-Training steps per epoch: 93
-Validation steps: 23
-Test steps: 11
+Validation samples: 20,000
+Test samples: 10,000
+Training steps per epoch: 312
+Validation steps: 78
+Test steps: 39
 
 Preprocessing (All datasets):
 ------------------------------------------------------------
@@ -47,8 +47,12 @@ Augmentation (Training Only):
   - Random horizontal flip (probability: 0.5)
   - Random rotation: ±10°
   - Random brightness: ±20%
-  - Random contrast: [0.8, 1.2]
-  - Random saturation: [0.8, 1.2]
+  - Random contrast: (0.8, 1.2)
+  - Random saturation: (0.8, 1.2)
+
+Advanced Augmentations: DISABLED (mixup_alpha=0, cutmix_alpha=0)
+
+Random Erasing: DISABLED (random_erasing_prob=0)
 
 Rationale:
 ------------------------------------------------------------
