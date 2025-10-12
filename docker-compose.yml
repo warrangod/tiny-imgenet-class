@@ -15,7 +15,7 @@ services:
       - TF_FORCE_GPU_ALLOW_GROWTH=true
       - TF_CPP_MIN_LOG_LEVEL=2
 
-    # Volume mounts - CODE CHANGES REFLECTED IMMEDIATELY!
+    # Volume mounts
     volumes:
       - ./src:/app/src
       - ./scripts:/app/scripts
@@ -25,7 +25,7 @@ services:
       - ./checkpoints:/app/checkpoints
       - ./configs:/app/configs
       - ./experiments:/app/experiments
-      - ./results:/app/results  # NEW: Mount results directory
+      - ./results:/app/results
 
     # Port mappings
     ports:

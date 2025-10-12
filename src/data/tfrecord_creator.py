@@ -142,6 +142,11 @@ class TinyImageNetTFDataset:
             'random_erasing_prob': 0.0,  # 0 = disabled, recommended 0.25-0.5
             'random_erasing_area_ratio': (0.02, 0.2),  # Min/max area ratio for erased region
             'random_erasing_fill': 'random',  # Fill method: 'random', 'mean', 'noise'
+            'min_aspect': 0.3,  # Minimum aspect ratio for erased rectangle
+            'max_aspect': None,  # Maximum aspect ratio (None = 1/min_aspect)
+            'min_count': 1,  # Minimum number of rectangles to erase
+            'max_count': 1,  # Maximum number of rectangles to erase
+            'trials': 10,  # Maximum trials for finding valid rectangle placement
         }
 
     def load_hf_dataset(self) -> Dict:
@@ -506,6 +511,24 @@ class TinyImageNetTFDataset:
         """
         # Get configuration
         prob = self.aug_config.get('random_erasing_prob', 0.25)
+
+        # Apply random erasing with specified probability using tf.cond
+        uniform_random = tf.random.uniform(shape=[], minval=0., maxval=1.0)
+        mirror_cond = tf.less(uniform_random, prob)
+        return tf.cond(mirror_cond, lambda: self._erase_area_simple(image), lambda: image)
+
+    @tf.function
+    def _erase_area_simple(self, image: tf.Tensor) -> tf.Tensor:
+        """
+        Simple erase area implementation based on TensorFlow reference.
+
+        Args:
+            image: Input image tensor
+
+        Returns:
+            Image with erased area
+        """
+        # Get configuration
         area_ratio_range = self.aug_config.get('random_erasing_area_ratio', (0.02, 0.2))
         min_aspect = self.aug_config.get('min_aspect', 0.3)
         max_aspect = self.aug_config.get('max_aspect', None) or 1.0 / min_aspect
@@ -514,16 +537,96 @@ class TinyImageNetTFDataset:
         min_count = self.aug_config.get('min_count', 1)
         max_count = self.aug_config.get('max_count', 1)
 
-        # Apply random erasing with specified probability
-        uniform_random = tf.random.uniform(shape=[], minval=0., maxval=1.0)
-        if tf.greater(uniform_random, prob):
-            return image
+        # Determine number of rectangles to erase
+        if min_count == max_count:
+            count = min_count
+        else:
+            count = tf.random.uniform(
+                shape=[],
+                minval=int(min_count),
+                maxval=int(max_count - min_count + 1),
+                dtype=tf.int32
+            )
 
-        # Use tf.cond for conditional execution
-        return self._erase_area(
-            image, area_ratio_range, min_aspect, max_aspect,
-            fill_method, trials, min_count, max_count
-        )
+        image_height = tf.shape(image)[0]
+        image_width = tf.shape(image)[1]
+        area = tf.cast(image_width * image_height, tf.float32)
+
+        # Precompute log aspect range for efficiency
+        min_log_aspect = tf.math.log(min_aspect)
+        max_log_aspect = tf.math.log(max_aspect)
+
+        # Helper function to fill rectangle based on fill method
+        def get_fill_value():
+            if fill_method == 'random':
+                return tf.random.normal(tf.shape(image), dtype=image.dtype)
+            elif fill_method == 'mean':
+                # ImageNet mean in normalized space
+                return tf.constant([0.485, 0.456, 0.406], dtype=image.dtype)
+            elif fill_method == 'noise':
+                return tf.random.normal(
+                    tf.shape(image), mean=0.5, stddev=0.2, dtype=image.dtype
+                )
+            else:
+                return None
+
+        # Try to erase rectangles (simplified loop)
+        for _ in range(max_count):  # Use max_count as upper bound
+            # Generate target area
+            erase_area = tf.random.uniform(
+                shape=[],
+                minval=area * area_ratio_range[0],
+                maxval=area * area_ratio_range[1]
+            )
+
+            # Log-uniform aspect ratio sampling
+            log_aspect = tf.random.uniform(
+                shape=[],
+                minval=min_log_aspect,
+                maxval=max_log_aspect
+            )
+            aspect_ratio = tf.math.exp(log_aspect)
+
+            # Calculate rectangle dimensions
+            half_height = tf.cast(
+                tf.math.round(tf.math.sqrt(erase_area * aspect_ratio) / 2),
+                dtype=tf.int32
+            )
+            half_width = tf.cast(
+                tf.math.round(tf.math.sqrt(erase_area / aspect_ratio) / 2),
+                dtype=tf.int32
+            )
+
+            # Check if rectangle fits within image bounds
+            can_fit = tf.logical_and(
+                2 * half_height < image_height,
+                2 * half_width < image_width
+            )
+
+            def apply_erase():
+                """Apply the rectangle erasing."""
+                center_height = tf.random.uniform(
+                    shape=[],
+                    minval=0,
+                    maxval=image_height - 2 * half_height,
+                    dtype=tf.int32
+                )
+                center_width = tf.random.uniform(
+                    shape=[],
+                    minval=0,
+                    maxval=image_width - 2 * half_width,
+                    dtype=tf.int32
+                )
+
+                fill_value = get_fill_value()
+                return _fill_rectangle(
+                    image, center_width, center_height, half_width, half_height, fill_value
+                )
+
+            # Apply erase if it fits
+            image = tf.cond(can_fit, apply_erase, lambda: image)
+
+        return image
 
     @tf.function
     def _erase_area(self, image: tf.Tensor, area_ratio_range: tuple,
