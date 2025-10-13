@@ -17,7 +17,7 @@ Based on EDA findings:
 
 Dataset Configuration
 ------------------------------------------------------------
-Batch size: 256
+Batch size: 128
 Image size: (64, 64)
 Number of classes: 200
 Train/Val split ratio: 80.0%
@@ -28,9 +28,9 @@ Training samples (after augmentation): 80,000
   → Samples per class: 400
 Validation samples: 20,000
 Test samples: 10,000
-Training steps per epoch: 312
-Validation steps: 78
-Test steps: 39
+Training steps per epoch: 625
+Validation steps: 156
+Test steps: 78
 
 Preprocessing (All datasets):
 ------------------------------------------------------------

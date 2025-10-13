@@ -21,8 +21,8 @@ services:
       - ./scripts:/app/scripts
       - ./notebooks:/app/notebooks
       - ./data:/app/data
-      - ./logs:/app/logs
-      - ./checkpoints:/app/checkpoints
+      # - ./logs:/app/logs
+      # - ./checkpoints:/app/checkpoints
       - ./configs:/app/configs
       - ./experiments:/app/experiments
       - ./results:/app/results
