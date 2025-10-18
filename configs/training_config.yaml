@@ -1,177 +1,142 @@
 # Training Configuration for Tiny ImageNet Classification
-# All configurations based on EDA insights and assignment requirements
+# Updated to match current train.py expected structure
+# All configurations based on EDA insights and paper-based hyperparameters
+
+# Experiment metadata
+experiment_name: "default_training_config"
+description: "Default training configuration for Tiny ImageNet classification"
 
 # Data Configuration
 data:
   data_dir: "./data"
   batch_size: 64
-  augmentation_multiplier: 4  # 500 → 10,000 samples/class
-  train_split: 0.8  # 80% for training
-  test_split: 0.2   # 20% for testing (model comparison)
-  shuffle_buffer: 50000
+  image_size: [224, 224]  # Default for ResNet/other models, ViT can override
   cache: true
   seed: 42
-  
-# Model Architectures
-models:
-  basic_cnn:
-    name: "BasicCNN"
-    dropout_rate: 0.5
-    description: "Simple CNN baseline with 4 conv blocks"
 
-  resnet18:
-    name: "ResNet18"
-    description: "Lighter residual network with basic blocks (from scratch, no pretrained weights)"
+  # Dataset configuration
+  num_classes: 200  # Full Tiny ImageNet dataset
+  train_val_split_ratio: 0.8  # 80% train, 20% validation from HF 'train' split
 
-  resnet50:
-    name: "ResNet50"
-    description: "Deep residual network with bottleneck blocks (from scratch, no pretrained weights)"
+  # Augmentation configuration (paper-accurate)
+  augmentation:
+    horizontal_flip: true          # p=0.5
+    rotation_degrees: 10           # ±10° (paper-specified)
+    brightness_delta: 0.2          # ±0.2 (paper-specified)
+    contrast_range: [0.8, 1.2]     # Paper's range
+    saturation_range: [0.8, 1.2]   # Paper's range
+    augmentation_multiplier: 1     # Default: no dataset multiplication
 
-  vit:
-    name: "VisionTransformer"
-    patch_size: 8
-    embed_dim: 256
-    num_heads: 8
-    num_blocks: 6
-    mlp_dim: 512
-    dropout: 0.1
-    description: "Vision Transformer with 8x8 patches"
+    # Advanced augmentations (optional, for small data mitigation)
+    mixup_alpha: 0.0               # Disabled by default
+    cutmix_alpha: 0.0              # Disabled by default
+    random_erasing_prob: 0.0       # Disabled by default
 
-# Training Configuration (Model-Specific)
+# Model Configuration (Default - ResNet-18)
+model:
+  name: "resnet18"
+  input_shape: [224, 224, 3]
+  num_classes: 200
+
+# Training Configuration
 training:
-  basic_cnn:
-    epochs: 100
-    batch_size: 64
-    initial_lr: 0.001
-    optimizer: "adam"
-    early_stopping_patience: 20
-    reduce_lr_patience: 5
-    reduce_lr_factor: 0.5
+  epochs: 200  # Standard training length
+  batch_size: 64
 
-  resnet18:
-    epochs: 100
-    batch_size: 64  # Medium model, medium batch
-    initial_lr: 0.001
-    optimizer: "adam"
-    early_stopping_patience: 15
-    reduce_lr_patience: 5
-    reduce_lr_factor: 0.5
+  # Optimizer configuration (SGD with momentum - paper-based)
+  optimizer: "sgd"
+  momentum: 0.9
+  initial_lr: 0.1
+  weight_decay: 5.0e-4
 
-  resnet50:
-    epochs: 100
-    batch_size: 32  # Larger model, smaller batch
-    initial_lr: 0.0005
-    optimizer: "adam"
-    early_stopping_patience: 15
-    reduce_lr_patience: 5
-    reduce_lr_factor: 0.5
+  # Learning rate schedule (step decay - paper-based)
+  lr_schedule:
+    type: "step"
+    decay_epochs: [100, 150]  # Decay at 50% and 75% of training
+    decay_factor: 0.1
 
-  vit:
-    epochs: 100
-    batch_size: 32
-    initial_lr: 0.0001  # Lower LR for transformer
-    optimizer: "adam"
-    early_stopping_patience: 20
-    reduce_lr_patience: 7
-    reduce_lr_factor: 0.5
+  # Early stopping configuration
+  early_stopping_patience: 30
 
-# Loss and Metrics
-loss: "sparse_categorical_crossentropy"  # Use sparse since labels are integers, not one-hot
-
-metrics:
-  - "accuracy"           # Top-1 accuracy (primary metric)
-  - "top5_accuracy"      # Top-5 accuracy (important for 200 classes)
-
-# Callbacks
-callbacks:
+  # Model checkpointing
   model_checkpoint:
     monitor: "val_accuracy"
     save_best_only: true
     mode: "max"
 
-  early_stopping:
-    monitor: "val_accuracy"
-    mode: "max"
-    restore_best_weights: true
+  # Advanced training options (optional)
+  label_smoothing: 0.0  # Disabled by default
+  clipnorm: null        # Disabled by default
 
-  reduce_lr:
-    monitor: "val_accuracy"
-    mode: "max"
-    min_lr: 1.0e-7
-
-  tensorboard:
-    histogram_freq: 1
-    write_graph: true
-
-# Paths
-paths:
-  checkpoint_dir: "./checkpoints"
-  log_dir: "./logs"
-  model_save_dir: "./saved_models"
-
-# Evaluation Criteria (Assignment Requirement)
+# Evaluation Configuration
 evaluation:
-  primary_metric: "accuracy"
-  primary_metric_explanation: >
-    Top-1 accuracy measures the exact match between predicted and true labels.
-    This is the standard metric for multi-class classification tasks.
+  metrics:
+    - "accuracy"
+    - "top5_accuracy"
+  measure_inference_time: true
+  measure_flops: false
 
-  secondary_metric: "top5_accuracy"
-  secondary_metric_explanation: >
-    Top-5 accuracy measures if the true label is within the top 5 predictions.
-    This is particularly important for Tiny ImageNet with 200 classes, as it
-    indicates the model's confidence and discriminative ability.
+# Logging Configuration
+logging:
+  log_dir: "./logs"
+  tensorboard: true
+  csv_logger: true
+  save_frequency: 10
 
-  loss_function: "categorical_crossentropy"
-  loss_function_explanation: >
-    Categorical cross-entropy is the standard loss for multi-class classification.
-    It penalizes confident wrong predictions and encourages well-calibrated
-    probability distributions. Works well with softmax activation.
+# Checkpoint Configuration
+checkpoint:
+  save_dir: "./checkpoints"
+  save_best_only: true
+  monitor: "val_accuracy"
 
-# Overfitting Mitigation Strategies (Assignment Requirement)
-overfitting_mitigation:
-  data_augmentation:
-    enabled: true
-    multiplier: 20
-    description: "20x augmentation increases dataset from 100K to 2M samples"
+# Alternative Model Configurations (Commented Examples)
+# To use a different model, uncomment and modify the model section above:
 
-  dropout:
-    enabled: true
-    rates: [0.2, 0.3, 0.4, 0.5]
-    description: "Progressive dropout in deeper layers"
+# Basic CNN Example:
+# model:
+#   name: "basic_cnn"
+#   input_shape: [64, 64, 3]
+#   num_classes: 200
+#   dropout_rate: 0.5
 
-  batch_normalization:
-    enabled: true
-    description: "After each conv/dense layer for stable training"
+# ResNet-50 Example:
+# model:
+#   name: "resnet50"
+#   input_shape: [224, 224, 3]
+#   num_classes: 200
 
-  early_stopping:
-    enabled: true
-    patience: 15-20
-    description: "Stop training when validation accuracy stops improving"
-
-  learning_rate_reduction:
-    enabled: true
-    patience: 5-7
-    description: "Reduce LR when validation accuracy plateaus"
-
-  regularization:
-    l2_weight_decay: 0.0001
-    description: "L2 regularization on conv/dense layers"
+# Vision Transformer Example:
+# model:
+#   name: "vit_tiny"
+#   input_shape: [64, 64, 3]  # Native resolution for efficiency
+#   num_classes: 200
+#   patch_size: 8
+#   embed_dim: 192
+#   num_heads: 3
+#   num_blocks: 12
+#   mlp_dim: 768
+#   dropout: 0.1
+#   # ViT-specific training
+# training:
+#   optimizer: "adamw"
+#   initial_lr: 0.001
+#   weight_decay: 0.01
+#   label_smoothing: 0.1
 
 # System Information (Assignment Requirement)
 system:
   os: "Ubuntu 20.04 LTS (Docker container)"
-  framework: "TensorFlow 2.20.0"
-  python: "3.11.0"
+  framework: "TensorFlow 2.17.0"
+  python: "3.10+"
   gpu: "NVIDIA GeForce RTX 3080 (10GB VRAM)"
   cuda: "12.3"
-  docker: "28.1.1"
+  docker: "tensorflow/tensorflow:latest-gpu"
 
 # EDA-Driven Design Decisions
 eda_insights:
   limited_data:
     finding: "Only 500 samples per class"
-    action: "20x data augmentation to 10,000 samples/class"
+    action: "Strong data augmentation and regularization"
 
   balanced_dataset:
     finding: "Perfectly balanced (500 samples/class, std=0)"
@@ -179,20 +144,18 @@ eda_insights:
 
   small_images:
     finding: "All images are 64×64 pixels"
-    action: "Limit downsampling, adapt architectures for small inputs"
+    action: "Native 64×64 processing for efficiency, 224×224 for ResNet compatibility"
 
   many_classes:
     finding: "200 classes to discriminate"
-    action: "Use top-5 accuracy, strong regularization, sufficient capacity"
+    action: "Use top-5 accuracy, sufficient model capacity"
 
   good_quality:
     finding: "Minimal quality issues (0.6% dark, 0.1% bright)"
-    action: "Standard augmentations sufficient, no special handling"
+    action: "Standard augmentations sufficient"
 
-# Notes
-notes:
-  - "All models trained from scratch (no pretrained weights)"
-  - "Train/test split (80:20) from augmented data for model comparison"
-  - "Validation set (10K samples) kept separate for final evaluation"
-  - "Same data, metrics, and evaluation protocol for fair comparison"
-  - "All decisions traceable to EDA findings"
+# Usage Notes:
+# - This is a default template. For specific experiments, create copies in configs/experiments/
+# - To use with train.py: python src/training/train.py --config configs/training_config.yaml
+# - All models trained from scratch (no pretrained weights)
+# - Paper-based hyperparameters used where possible

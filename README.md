@@ -264,7 +264,7 @@ docker compose run --rm tiny-imagenet-trainer \
 
 | Requirement | Status | Location |
 |-------------|--------|----------|
-| End-to-end diagram | ✅ | `docs/summery/03_TEXT_IMAGE_SEARCH_DESIGN.md` |
+| End-to-end diagram | ✅ | `docs/TASK_2/task_2_concept_design_text_to_image_search.md` |
 | Diagram description | ✅ | Same document |
 
 ---
@@ -284,10 +284,8 @@ docker compose run --rm tiny-imagenet-trainer \
 ## Questions?
 
 For detailed information:
-- **Assignment compliance**: `docs/ASSIGNMENT_COMPLIANCE_MAPPING.md`
 - **EDA insights**: `notebooks/02_eda.ipynb`
-- **Paper sources**: `docs/01_cnn_vit_efficiency_study.md`, `docs/02_tiny_imagenet_finetuning.md`
+- **Paper sources**: `docs/01_cnn_vit_efficiency_study.md`, `docs/02_tiny_imagenet_finetuning.md` , 
+                    `docs/03_vit_small_patch16_tiny_imagenet_guide.md`
 
 ---
-
-*License: Take-home assignment submission for evaluation purposes.*
