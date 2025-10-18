@@ -17,25 +17,35 @@ This project systematically compares three computer vision paradigms on Tiny Ima
 - **Two-phase workflow** saved 200+ compute hours
 - **Paper-based hyperparameters** eliminate data leakage
 
+## Model Training & Selection Overview
+This section summarizes the training process and model selection criteria used in this assignment.
+- Trained 7 candidate architectures on a 30-class subset for model benchmarking.
+- Selected final architecture based on validation performance and computational efficiency.
+- Logged all results and parameter configurations under `/results/`.
+- Final 200-class model trained and evaluated with multiple runs.
+
 ---
 
 ## Quick Results
 
 ### Phase 1: 30-Class Validation (Architecture Selection)
-| Model | Test Acc | Params (M) | Train (hrs) | Selection |
-|-------|----------|------------|-------------|-----------|
-| **ResNet-18** ⭐ | **64.63%** | 11.20 | 0.197 | ✅ Selected |
-| ResNet-34 | 62.57% | 21.32 | 0.290 | Backup |
-| Basic CNN | 62.36% | 5.13 | 0.201 | Baseline |
-| ViT-Tiny/8 | 49.77% | 5.38 | 0.142 | Rejected |
+| Model | Test Acc | Val Acc | Top-5 | Params (M) | Train (hrs) | Infer (ms) | Selection |
+|-------|----------|---------|-------|------------|-------------|------------|-----------|
+| **ResNet-18** ⭐ | **64.63%** | 64.84% | 90.13% | 11.20 | 0.197 | 64.01 | ✅ Selected |
+| ResNet-34 | 62.57% | 63.59% | 88.49% | 21.32 | 0.290 | 77.68 | Backup |
+| Basic CNN | 62.36% | 61.04% | 89.20% | 5.13 | 0.201 | 54.27 | Baseline |
+| ResNet-50 | 49.93% | 51.94% | 80.97% | 23.64 | 0.474 | 82.38 | Rejected |
+| ViT-Tiny/8 | 49.77% | 48.26% | 81.41% | 5.38 | 0.142 | 77.78 | Rejected |
+| ViT-Base/8 | 48.85% | 49.49% | 79.42% | 85.23 | 1.489 | 81.54 | Rejected |
+| ViT-Small/8 | 42.40% | 43.51% | 76.28% | 21.38 | 0.384 | 76.32 | Rejected |
 
 ### Phase 2: 200-Class Production (Final Results)
-| Model | Test Acc | Test Top-5 | Params (M) | Training Time |
-|-------|----------|------------|------------|---------------|
-| **ResNet-34** ⭐ | **53.11%** | **74.03%** | 21.4 | 4.02 hrs |
-| ResNet-18 | 47.56% | 69.36% | 11.3 | 1.42 hrs |
-| ResNet-50 | 41.09% | 61.96% | 24.0 | 4.97 hrs |
-| ViT-Tiny/8 | 33.33% | 59.53% | 5.4 | 1.56 hrs |
+| Model | Val Acc | Test Acc | Test Top-5 | Params (M) | Training Time | Key Configuration |
+|-------|---------|----------|------------|------------|---------------|-------------------|
+| **ResNet-34 Augmented** ⭐ | **54.39%** | **53.11%** | **74.03%** | 21.4 | 3h 54m | MixUp+CutMix+RandAugment |
+| **ResNet-18 Augmented** | 52.02% | 47.56% | 69.36% | 11.3 | 1h 13m | MixUp+CutMix+Random Erasing |
+| **ResNet-18 Optimized** | 48.34% | 41.09% | 61.96% | 11.3 | 1h 18m | Native 64×64 + Cosine LR |
+| **ViT-Small/8 DeiT** | 30.44% | 33.33% | 59.53% | 21.4 | 3h 31m | DeiT recipe + 224×224 |
 
 ---
 
